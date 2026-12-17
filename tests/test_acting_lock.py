@@ -39,12 +39,19 @@ def test_a_second_holder_is_refused_and_the_lock_is_let_go():
 
 
 def test_another_process_holds_it_until_it_dies():
+    # A Windows venv's python.exe is a launcher that runs the real interpreter
+    # as its child: killing the launcher would leave the child holding the
+    # lock. Run the interpreter itself, with this venv's packages.
+    import sysconfig
+
+    python = getattr(sys, "_base_executable", sys.executable) if os.name == "nt" else sys.executable
+    path = [str(Path(__file__).resolve().parents[1] / "src"), sysconfig.get_paths()["purelib"]]
     holder = subprocess.Popen(
-        [sys.executable, "-c", HOLDER, str(acting.lock_path())],
+        [python, "-c", HOLDER, str(acting.lock_path())],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
-        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(path)},
     )
     try:
         assert holder.stdout.readline().strip() == "held"
