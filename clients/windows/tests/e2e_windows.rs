@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use freefall_client_core::backend::{Accessibility, AxAction, Capture, Frame};
 use freefall_client_core::privacy::{self, AxNode, CapturePlan, CaptureScope, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{AxElement, BrainEvent, DisplayInfo, Mode};
-use freefall_client_core::safety::{Decision, InputArbiter};
+use freefall_client_core::safety::{Decision, InputArbiter, UserEvent, UserEventKind};
 use freefall_client_core::transport::WsTransport;
 use freefall_client_core::{Client, ClientConfig};
 use freefall_windows::{CLIENT_NAME, win};
@@ -327,6 +327,29 @@ fn full_screen_capture_sends_the_primary_display() {
 }
 
 #[test]
+fn sessions_on_new_threads_still_capture() {
+    if !enabled() {
+        return;
+    }
+    // An app runs one session after another on fresh threads. Each thread's
+    // exit used to tear down the MTA under the `windows` crate's cached WinRT
+    // factories, and the next session crashed (access violation) in
+    // GraphicsCaptureSession::IsSupported.
+    for round in 0..3 {
+        std::thread::spawn(move || {
+            win::init().unwrap();
+            let mut b = win::backends(None, false).unwrap();
+            let bounds = b.capture.display_bounds(1).unwrap();
+            let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
+            let f = b.capture.grab(1, &plan).unwrap();
+            assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8], "round {round}");
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+#[test]
 fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     if !enabled() {
         return;
@@ -353,19 +376,33 @@ fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
         unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
         std::thread::sleep(Duration::from_millis(50));
     };
+    // Only Esc presses count here: on a desktop someone is using, their own
+    // mouse moves land in the same window and rightly take over.
+    let escapes = |events: Vec<UserEvent>| {
+        events
+            .into_iter()
+            .filter(|e| e.kind == UserEventKind::KeyDown { escape: true })
+            .collect::<Vec<_>>()
+    };
     // The agent's own Esc (tagged) twice: ignored.
     esc(freefall_windows::keys::EXTRA_INFO);
     esc(freefall_windows::keys::EXTRA_INFO);
     std::thread::sleep(Duration::from_millis(200));
     let mut a = InputArbiter::new();
-    let decisions: Vec<Decision> = monitor.drain().into_iter().map(|e| a.observe(e, true)).collect();
+    let decisions: Vec<Decision> = escapes(monitor.drain())
+        .into_iter()
+        .map(|e| a.observe(e, true))
+        .collect();
     assert!(!decisions.is_empty(), "the hooks saw nothing");
     assert!(decisions.iter().all(|d| *d == Decision::Ignore), "{decisions:?}");
     // The same keys untagged (as if the user pressed them): Esc twice stops everything.
     esc(0);
     esc(0);
     std::thread::sleep(Duration::from_millis(200));
-    let decisions: Vec<Decision> = monitor.drain().into_iter().map(|e| a.observe(e, true)).collect();
+    let decisions: Vec<Decision> = escapes(monitor.drain())
+        .into_iter()
+        .map(|e| a.observe(e, true))
+        .collect();
     assert!(decisions.contains(&Decision::KillAll), "{decisions:?}");
 }
 

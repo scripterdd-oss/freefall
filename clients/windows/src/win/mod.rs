@@ -10,13 +10,19 @@ pub mod probe;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
 use crate::winlist;
 
-/// Once per process, on the thread that runs the session: per-monitor DPI
-/// awareness (every coordinate is a physical pixel) and a COM apartment.
+/// On every thread that runs a session: per-monitor DPI awareness (every
+/// coordinate is a physical pixel) and a COM apartment.
+///
+/// The MTA is pinned for the life of the process. The `windows` crate caches
+/// WinRT factories (GraphicsCaptureSession's, for one) process-wide; without
+/// the pin, COM tears the MTA down when a session's thread exits, and the
+/// next session on a new thread crashed in `IsSupported` on the stale factory
+/// (an app runs many sessions in one process; the CLI runs one).
 pub fn init() -> Result<(), String> {
     // SAFETY: process-wide settings, called before any window or COM object.
     unsafe {
@@ -27,7 +33,15 @@ pub fn init() -> Result<(), String> {
             return Err(format!("COM: {}", windows::core::Error::from(hr)));
         }
     }
-    Ok(())
+    static PIN: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    PIN.get_or_init(|| {
+        // SAFETY: no arguments; the cookie is never passed to
+        // CoDecrementMTAUsage, so the MTA lives until the process exits.
+        unsafe { CoIncrementMTAUsage() }
+            .map(|_cookie| ())
+            .map_err(|e| format!("COM: {e}"))
+    })
+    .clone()
 }
 
 /// The app instance for `--private NAME`: the process of the topmost visible
