@@ -1,6 +1,8 @@
 //! A whole client session against a scripted brain in memory, with the fake
 //! OS backends. Nothing on this machine is captured or touched.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{AxAction, Input};
@@ -10,6 +12,7 @@ use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use freefall_client_core::protocol::*;
 use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
+use freefall_client_core::session::ConfirmAsk;
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
 use freefall_client_core::{Client, ClientConfig};
 use serde_json::{Value, json};
@@ -616,6 +619,151 @@ fn esc(t: f64) -> UserEvent {
         tag: 0,
         t,
     }
+}
+
+/// The app's confirmation ask: answers `answers` in order (then no) and
+/// records each summary and wait.
+/// Each question the ask got: the summary and the wait.
+type Asked = Rc<RefCell<Vec<(String, Duration)>>>;
+
+fn asker(answers: Vec<bool>) -> (ConfirmAsk, Asked) {
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let log = asked.clone();
+    let mut answers = answers.into_iter();
+    let ask: ConfirmAsk = Box::new(move |summary: &str, wait: Duration| {
+        log.borrow_mut().push((summary.to_string(), wait));
+        answers.next().unwrap_or(false)
+    });
+    (ask, asked)
+}
+
+fn confirm_request(brain: &mut Brain, id: &str) {
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": id, "cmd_id": "c9", "summary": "press return (button \"Send\")", "countdown_s": 60}),
+    );
+}
+
+/// Every text event until `confirm.reply`, and that reply.
+fn until_reply(brain: &mut Brain) -> (Vec<(String, Value)>, Value) {
+    let mut before = Vec::new();
+    loop {
+        let (k, d) = brain.next();
+        if k == "confirm.reply" {
+            return (before, d);
+        }
+        before.push((k, d));
+    }
+}
+
+const fn moved(t: f64) -> UserEvent {
+    UserEvent {
+        kind: UserEventKind::MouseMove,
+        tag: 0,
+        t,
+    }
+}
+
+#[test]
+fn drive_confirmations_ask_the_user_and_relay_the_answer() {
+    let (mut c, mut brain, _h) = drive_session();
+    let (ask, asked) = asker(vec![true, false]);
+    c.set_confirm_ask(ask);
+    confirm_request(&mut brain, "k1");
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": true})
+    );
+    confirm_request(&mut brain, "k2");
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k2", "approved": false})
+    );
+    let asked = asked.borrow();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0].0, "press return (button \"Send\")");
+    assert_eq!(
+        asked[0].1,
+        Duration::from_secs(58),
+        "a little under the brain's countdown"
+    );
+    assert!(!c.stopped());
+}
+
+#[test]
+fn the_wait_stays_under_the_brains_countdown() {
+    use freefall_client_core::session::confirm_wait;
+    assert_eq!(confirm_wait(60.0), Duration::from_secs(58));
+    assert_eq!(confirm_wait(10.0), Duration::from_secs(8));
+    assert_eq!(confirm_wait(1000.0), Duration::from_secs(58));
+    assert_eq!(confirm_wait(0.5), Duration::from_secs(1));
+    assert_eq!(confirm_wait(f64::NAN), Duration::from_secs(1));
+    assert_eq!(confirm_wait(f64::INFINITY), Duration::from_secs(1));
+}
+
+#[test]
+fn clicks_and_moves_while_answering_are_not_a_takeover() {
+    let (mut c, mut brain, h) = drive_session();
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "hold control")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    // Busy (a key held): a click would normally be a takeover.
+    c.set_user_monitor(monitor(vec![vec![], vec![moved(2.0), moved(2.05), moved(2.1), CLICK]]));
+    let (ask, _) = asker(vec![true]);
+    c.set_confirm_ask(ask);
+    confirm_request(&mut brain, "k1");
+    c.pump(T).unwrap();
+    let (before, reply) = until_reply(&mut brain);
+    assert!(before.is_empty(), "no nack: {before:?}");
+    assert_eq!(reply["approved"], json!(true));
+    assert_eq!(h.held.borrow().names(), ["control"], "nothing let go");
+    assert!(brain.idle());
+}
+
+#[test]
+fn escape_twice_while_asked_is_a_no_and_stops_everything() {
+    let (mut c, mut brain, _h) = drive_session();
+    c.set_user_monitor(monitor(vec![vec![], vec![CLICK, esc(2.0), esc(2.3)]]));
+    // Even if the card's Allow got through, Esc twice wins.
+    let (ask, _) = asker(vec![true]);
+    c.set_confirm_ask(ask);
+    confirm_request(&mut brain, "k1");
+    c.pump(T).unwrap();
+    let (before, reply) = until_reply(&mut brain);
+    let nacks: Vec<&Value> = before
+        .iter()
+        .filter(|(k, _)| k == "computer.input.nack")
+        .map(|(_, d)| d)
+        .collect();
+    assert_eq!(nacks.len(), 1, "{before:?}");
+    assert_eq!(nacks[0]["scope"], json!("escape"));
+    assert_eq!(reply["approved"], json!(false));
+    assert!(c.stopped());
+    // Stopped: later confirmations are a no without asking.
+    let (ask, asked) = asker(vec![true]);
+    c.set_confirm_ask(ask);
+    confirm_request(&mut brain, "k2");
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("confirm.reply")["approved"], json!(false));
+    assert!(asked.borrow().is_empty());
+}
+
+#[test]
+fn a_takeover_before_the_question_is_a_no_without_asking() {
+    let (mut c, mut brain, _h) = drive_session();
+    let r = command(&mut brain, &mut c, json!([cmd("c1", "hold control")]));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    c.set_user_monitor(monitor(vec![vec![CLICK]]));
+    let (ask, asked) = asker(vec![true]);
+    c.set_confirm_ask(ask);
+    confirm_request(&mut brain, "k1");
+    c.pump(T).unwrap();
+    let (before, reply) = until_reply(&mut brain);
+    assert_eq!(before[0].0, "computer.input.nack");
+    assert_eq!(before[0].1["scope"], json!("user-input"));
+    assert_eq!(reply["approved"], json!(false));
+    assert!(asked.borrow().is_empty(), "the user already took over");
 }
 
 #[test]

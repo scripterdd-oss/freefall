@@ -19,7 +19,7 @@ use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
-use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
+use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, ConfirmAsk, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,14 +60,13 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
+    // Drive is refused here on purpose: only the Windows app drives, through
+    // run_drive_with_output, after the user allowed Drive in its settings,
+    // and it answers every confirmation itself. The drive fixes from the #55
+    // review (held keys left out of the modifier guard and released on Esc
+    // twice, takeover, a cut-short SendInput and exit; takeover firing while
+    // a batch runs; drive points and keys refused outside the target in
+    // Private mode) are tested with fakes and by the Windows e2e suite.
     if a.mode == Mode::Drive {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
@@ -201,6 +200,16 @@ enum Request<'a> {
     Speech(&'a Speech),
 }
 
+/// The app's drive consent: the user allowed Drive in the app, and the app
+/// asks them about every gated action (send, delete, pay, password). Only
+/// [`run_drive_with_output`] takes it; nothing else drives.
+pub struct Drive {
+    pub confirm: ConfirmAsk,
+}
+
+/// Refused: drive mode without the app's consent.
+pub const DRIVE_NEEDS_CONSENT: &str = "drive mode needs the app's consent: allow Drive in the app's settings";
+
 /// Connect, send one request, answer the brain until the task ends or time is up.
 /// A timeout or a task the brain stopped is an error; its lines are dropped
 /// (the binaries use [`run_with_output`], which prints them first).
@@ -225,7 +234,7 @@ pub fn run_with_output(
     output: impl FnMut(String),
 ) -> Result<(), String> {
     let request = a.text.as_deref().map(Request::Text);
-    run_request(client_name, a, backends, hooks, request, output)
+    run_request(client_name, a, backends, hooks, request, None, output)
 }
 
 /// [`run_with_output`] with a recording in place of `--text` (which it
@@ -239,7 +248,38 @@ pub fn run_speech_with_output(
     speech: &Speech,
     output: impl FnMut(String),
 ) -> Result<(), String> {
-    run_request(client_name, a, backends, hooks, Some(Request::Speech(speech)), output)
+    run_request(
+        client_name,
+        a,
+        backends,
+        hooks,
+        Some(Request::Speech(speech)),
+        None,
+        output,
+    )
+}
+
+/// Drive mode for the app: `a.mode` must be [`Mode::Drive`] and the request
+/// a recording or `a.text`. The session tells the brain the user consented,
+/// and `drive.confirm` answers each confirmation (none in time is a no).
+/// Takeover and Esc twice work as in every other mode.
+pub fn run_drive_with_output(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    speech: Option<&Speech>,
+    drive: Drive,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    if a.mode != Mode::Drive {
+        return Err("run_drive_with_output runs drive mode only".into());
+    }
+    let request = match speech {
+        Some(s) => Request::Speech(s),
+        None => Request::Text(a.text.as_deref().ok_or("drive needs a request: text or a recording")?),
+    };
+    run_request(client_name, a, backends, hooks, Some(request), Some(drive), output)
 }
 
 fn run_request(
@@ -248,6 +288,7 @@ fn run_request(
     backends: Backends,
     mut hooks: RunHooks,
     request: Option<Request>,
+    drive: Option<Drive>,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
@@ -260,6 +301,15 @@ fn run_request(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    // Drive only with the app's consent, which then answers confirmations.
+    let ask = match drive {
+        Some(d) if a.mode == Mode::Drive => {
+            cfg.drive_consent = true;
+            Some(d.confirm)
+        }
+        _ if a.mode == Mode::Drive => return Err(DRIVE_NEEDS_CONSENT.into()),
+        _ => None,
+    };
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -281,6 +331,9 @@ fn run_request(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(ask) = ask {
+        c.set_confirm_ask(ask);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
@@ -590,6 +643,8 @@ mod tests {
         audio_bytes: usize,
         kinds: Vec<String>,
         pointer: Option<serde_json::Value>,
+        /// The session.create data.
+        create: Option<serde_json::Value>,
     }
 
     /// A WebSocket brain on a free loopback port that answers
@@ -610,6 +665,7 @@ mod tests {
                 audio_bytes: 0,
                 kinds: Vec::new(),
                 pointer: None,
+                create: None,
             };
             while let Ok(msg) = ws.read() {
                 match msg {
@@ -622,7 +678,10 @@ mod tests {
                         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
                         let kind = v["type"].as_str().unwrap_or_default().to_string();
                         let reply = match kind.as_str() {
-                            ev::SESSION_CREATE => Some(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created)),
+                            ev::SESSION_CREATE => {
+                                got.create = Some(v["data"].clone());
+                                Some(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                            }
                             ev::INPUT_TEXT_APPEND => {
                                 let task = serde_json::json!({"task_id": 1, "state": "done", "title": "t"});
                                 Some(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, 2, &task))
@@ -789,6 +848,37 @@ mod tests {
         assert_eq!(got.kinds.last().map(String::as_str), Some(ev::INPUT_AUDIO_END));
         assert_eq!(got.pointer, Some(serde_json::json!({"x": 12.0, "y": 34.0})));
         assert!(out.contains(&"heard: open notepad".to_string()), "{out:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn only_the_apps_drive_entry_drives_and_it_tells_the_brain_the_user_consented() {
+        let path = consent_file("drive");
+        let mut a = parse_args(&s(&["--text", "type hello", "--seconds", "5"])).unwrap();
+        a.mode = Mode::Drive;
+        // The plain entries refuse drive before connecting.
+        let (hooks, _) = real_hooks(&path, &[]);
+        let err = run_with_output("test", &a, fakes::backends(None).0, hooks, |_| {}).unwrap_err();
+        assert_eq!(err, DRIVE_NEEDS_CONSENT);
+        // The drive entry runs drive mode only.
+        let dry = parse_args(&s(&["--text", "hi"])).unwrap();
+        let (hooks, _) = real_hooks(&path, &[]);
+        let drive = Drive {
+            confirm: Box::new(|_, _| false),
+        };
+        assert!(run_drive_with_output("test", &dry, fakes::backends(None).0, hooks, None, drive, |_| {}).is_err());
+        // With the app's consent, session.create says drive with consent.
+        let (url, brain) = stub_brain(anthropic_brain());
+        a.brain = url;
+        let (hooks, _) = real_hooks(&path, &[Some("\n")]);
+        let drive = Drive {
+            confirm: Box::new(|_, _| false),
+        };
+        let mut out = Vec::new();
+        run_drive_with_output("test", &a, fakes::backends(None).0, hooks, None, drive, |l| out.push(l)).unwrap();
+        let create = brain.join().unwrap().create.expect("no session.create");
+        assert_eq!(create["mode"], "drive", "{out:?}");
+        assert_eq!(create["drive_consent"], true);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

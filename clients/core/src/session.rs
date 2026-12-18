@@ -18,7 +18,7 @@ use crate::owner;
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent, UserEventKind};
 use crate::transport::{Incoming, Transport};
 
 #[derive(Debug, Clone)]
@@ -85,6 +85,18 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// Asks the user about one gated action (send, delete, pay, password) in the
+/// app's drive mode: gets the brain's summary and how long the user has,
+/// returns their answer. No answer in time must be a no.
+pub type ConfirmAsk = Box<dyn FnMut(&str, Duration) -> bool>;
+
+/// How long the user gets to answer: a little under the brain's countdown,
+/// so the reply lands before the brain gives up (a missing reply is a no).
+pub fn confirm_wait(countdown_s: f64) -> Duration {
+    let s = if countdown_s.is_finite() { countdown_s } else { 0.0 };
+    Duration::from_secs_f64((s - 2.0).clamp(1.0, 58.0))
+}
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -144,6 +156,9 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// Set by the app in drive mode: confirmations ask the user instead of
+    /// following `cfg.confirm`.
+    confirm_ask: Option<ConfirmAsk>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -175,6 +190,7 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirm_ask: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -448,7 +464,7 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = self.confirm(r)?;
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -630,6 +646,42 @@ impl<T: Transport> Client<T> {
     /// every command.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
         self.monitor = Some(monitor);
+    }
+
+    /// Ask the user on every confirmation instead of following the fixed
+    /// policy (the app's drive mode, after the user allowed Drive).
+    pub fn set_confirm_ask(&mut self, ask: ConfirmAsk) {
+        self.confirm_ask = Some(ask);
+    }
+
+    /// The answer to one `confirm.request`. Without an ask: the policy.
+    /// With one: what the user already did counts first (a takeover or Esc
+    /// twice is a no), then the user answers. Clicks and moves made while
+    /// answering are the answer, not a takeover; Esc still counts, so Esc
+    /// twice is a no and stops everything.
+    fn confirm(&mut self, r: &ConfirmRequest) -> Result<bool, String> {
+        if self.confirm_ask.is_none() {
+            return Ok(self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped);
+        }
+        if self.poll_user()? != Decision::Ignore || self.stopped {
+            return Ok(false);
+        }
+        let wait = confirm_wait(r.countdown_s);
+        let yes = match self.confirm_ask.as_mut() {
+            Some(ask) => ask(&r.summary, wait),
+            None => false,
+        };
+        let events = match self.monitor.as_mut() {
+            Some(m) => m(),
+            None => Vec::new(),
+        };
+        let mut user = Decision::Ignore;
+        for e in events {
+            if matches!(e.kind, UserEventKind::KeyDown { escape: true }) && self.on_user_event(e)? != Decision::Ignore {
+                user = Decision::Interrupt;
+            }
+        }
+        Ok(yes && user == Decision::Ignore && !self.stopped)
     }
 
     /// Feed everything the user did since the last poll to the session.
