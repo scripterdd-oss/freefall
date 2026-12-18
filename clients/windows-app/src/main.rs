@@ -210,7 +210,9 @@ fn show_popover(window: &WebviewWindow, near: Option<PhysicalPosition<f64>>) {
     let size = window.outer_size().unwrap_or_default();
     let (w, h) = (size.width as i32, size.height as i32);
     let monitor = window.primary_monitor().ok().flatten();
-    let (mw, mh) = monitor.as_ref().map_or((1920, 1080), |m| (m.size().width as i32, m.size().height as i32));
+    let (mw, mh) = monitor
+        .as_ref()
+        .map_or((1920, 1080), |m| (m.size().width as i32, m.size().height as i32));
     let (x, y) = match near {
         Some(p) => (p.x as i32 - w / 2, p.y as i32 - h - 16),
         None => (mw - w - 16, mh - h - 64),
@@ -282,20 +284,33 @@ fn main() {
                 show_popover(&window, None);
             }
         }))
-        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![AUTOSTART_ARG])))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec![AUTOSTART_ARG]),
+        ))
         .manage(App::default())
-        .invoke_handler(tauri::generate_handler![get_status, start, stop_brain, autostart, quit_app, hide_popover])
+        .invoke_handler(tauri::generate_handler![
+            get_status,
+            start,
+            stop_brain,
+            autostart,
+            quit_app,
+            hide_popover
+        ])
         .setup(move |app| {
             let handle = app.handle();
             let enabled = handle.autolaunch().is_enabled().unwrap_or(false);
             let open = MenuItem::with_id(handle, "open", "Open Freefall", true, None::<&str>)?;
-            let start = MenuItem::with_id(handle, "start", "Start brain", true, None::<&str>)?;
-            let stop = MenuItem::with_id(handle, "stop", "Stop brain", true, None::<&str>)?;
+            let start_item = MenuItem::with_id(handle, "start", "Start brain", true, None::<&str>)?;
+            let stop_item = MenuItem::with_id(handle, "stop", "Stop brain", true, None::<&str>)?;
             let sign_in = CheckMenuItem::with_id(handle, "autostart", "Start at sign-in", true, enabled, None::<&str>)?;
             let quit_item = MenuItem::with_id(handle, "quit", "Quit Freefall", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(handle)?;
             let sep2 = PredefinedMenuItem::separator(handle)?;
-            let menu = Menu::with_items(handle, &[&open, &sep, &start, &stop, &sign_in, &sep2, &quit_item])?;
+            let menu = Menu::with_items(
+                handle,
+                &[&open, &sep, &start_item, &stop_item, &sign_in, &sep2, &quit_item],
+            )?;
             app.manage(Menus {
                 autostart: sign_in.clone(),
             });
@@ -338,7 +353,11 @@ fn main() {
             // The popover hides when it loses focus, and closing it only hides it.
             WindowEvent::Focused(false) if window.label() == POPOVER => {
                 let _ = window.hide();
-                *window.state::<App>().hidden_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                *window
+                    .state::<App>()
+                    .hidden_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             }
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();

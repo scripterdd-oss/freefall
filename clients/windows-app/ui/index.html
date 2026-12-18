@@ -35,7 +35,7 @@
   button.main:disabled { opacity: .5; cursor: default; }
   label.row { display: flex; align-items: center; justify-content: space-between; cursor: pointer; }
   .switch { position: relative; width: 34px; height: 20px; flex: none; }
-  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; z-index: 1; }
   .switch span { position: absolute; inset: 0; border-radius: 10px; background: #3a3d44; transition: background .15s; }
   .switch span::after {
     content: ""; position: absolute; left: 3px; top: 3px; width: 14px; height: 14px;
