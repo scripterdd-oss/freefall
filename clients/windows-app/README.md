@@ -16,8 +16,29 @@ What it does today:
   (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`). A start at sign-in
   stays in the tray without opening the popover.
 
-Nothing here shares the screen yet. Settings, voice, consent and the overlay
-come in later steps.
+- The first launch opens the setup, and the tray menu and the popover open
+  it again later as Settings:
+  1. Model: OpenRouter, OpenAI, Anthropic, Gemini, Ollama, LM Studio, or the
+     Demo model (no key, nothing leaves the PC). For Ollama and LM Studio it
+     lists the models the local server has.
+  2. Key: kept in Windows Credential Manager as `Freefall/<ENV NAME>` (for
+     example `Freefall/OPENAI_API_KEY`), for this Windows user only. The pages
+     never get a key back, only whether one is saved. The app hands the key to
+     the brain it starts in that brain's environment, with the model as
+     `--app-provider`, as the Mac app does. Changing the model or the key
+     restarts a running brain; removing the key stops it.
+  3. What leaves your computer: who receives the screen with this model, what
+     is sent, what stays, and how to stop (Esc twice, and why it may not
+     reach Freefall while an administrator window has focus).
+  4. Test: a dry run on the real screen with a line you type. It says what it
+     would do and touches nothing. The consent question is the core gate's own
+     words and file (`~/.freefall/client-consent.json`), the same as the
+     terminal client; Accept and Don't share stand in for Enter and n.
+     Closing the window while it asks is a no.
+- Settings live in `%APPDATA%\Freefall\settings.json` (the model only).
+
+Nothing acts on the screen yet. Voice, drive mode and the overlay come in
+later steps.
 
 ## Build and run (development)
 

@@ -43,7 +43,7 @@
   }
   .switch input:checked + span { background: #ff6a35; }
   .switch input:checked + span::after { transform: translateX(14px); }
-  footer { margin-top: auto; display: flex; justify-content: flex-end; }
+  footer { margin-top: auto; display: flex; justify-content: space-between; }
   footer button { background: none; border: 0; color: #8b8f98; font: inherit; cursor: pointer; padding: 2px 4px; }
   footer button:hover { color: #eceef2; }
 </style>
@@ -57,6 +57,7 @@
   <div class="card" id="brain">
     <div class="status"><span class="dot"></span><span id="phase">Brain stopped</span></div>
     <div class="sub" id="detail">Starts on this computer.</div>
+    <div class="sub" id="model"></div>
     <button class="main" id="toggle">Start brain</button>
   </div>
   <div class="card">
@@ -64,7 +65,7 @@
       <span class="switch"><input type="checkbox" id="autostart"><span></span></span>
     </label>
   </div>
-  <footer><button id="quit">Quit Freefall</button></footer>
+  <footer><button id="settings">Settings</button><button id="quit">Quit Freefall</button></footer>
   <script src="app.js"></script>
 </body>
 </html>

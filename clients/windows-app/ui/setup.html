@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Freefall setup</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; }
+  body {
+    font: 13px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    background: #17181b; color: #eceef2;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  header { display: flex; align-items: center; gap: 10px; padding: 18px 22px 0; }
+  header img { width: 26px; height: 26px; }
+  header h1 { font-size: 15px; font-weight: 600; flex: 1; }
+  nav { display: flex; gap: 6px; padding: 14px 22px 0; }
+  nav button {
+    flex: 1; padding: 6px 4px 7px; border: 0; border-bottom: 2px solid #2c2e33;
+    background: none; color: #6b6f78; font: inherit; font-size: 12px; cursor: pointer; text-align: left;
+  }
+  nav button.on { color: #eceef2; border-color: #ff6a35; }
+  nav button.done { color: #a9adb6; border-color: #5a4036; }
+  nav button:disabled { cursor: default; color: #4a4d55; border-color: #24262b; }
+  main { flex: 1; overflow-y: auto; padding: 18px 22px; }
+  section { display: none; flex-direction: column; gap: 12px; }
+  section.on { display: flex; }
+  h2 { font-size: 18px; font-weight: 600; }
+  p.lead { color: #a9adb6; }
+  .providers { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .provider {
+    position: relative; display: block; padding: 8px 12px; border-radius: 9px; cursor: pointer;
+    background: #202227; border: 1px solid #2c2e33;
+  }
+  .provider input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+  .provider b { display: block; font-weight: 600; }
+  .provider small { display: block; color: #8b8f98; font-size: 11.5px; margin-top: 2px; }
+  .provider .tag { float: right; color: #3ccf7a; font-size: 11px; font-weight: 600; }
+  .provider:has(input:checked) { border-color: #ff6a35; background: #2a211d; }
+  .provider:has(input:focus-visible) { outline: 2px solid #ff6a35; outline-offset: 2px; }
+  label.field { display: flex; flex-direction: column; gap: 5px; color: #a9adb6; font-size: 12px; }
+  input.text, select {
+    width: 100%; padding: 8px 10px; border-radius: 7px; border: 1px solid #34373e;
+    background: #111214; color: #eceef2; font: inherit; font-size: 13px;
+  }
+  input.text:focus, select:focus { outline: none; border-color: #ff6a35; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row > :first-child { flex: 1; }
+  .card { background: #202227; border: 1px solid #2c2e33; border-radius: 10px; padding: 12px 14px; }
+  .card h3 { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+  .card ul { padding-left: 18px; display: flex; flex-direction: column; gap: 3px; }
+  .muted { color: #8b8f98; font-size: 12px; }
+  .ok { color: #3ccf7a; }
+  .err { color: #ff8a6a; min-height: 18px; }
+  .saved { display: flex; align-items: center; gap: 10px; }
+  .saved .ok { flex: 1; font-weight: 600; }
+  button.btn {
+    padding: 8px 14px; border: 0; border-radius: 8px; font: inherit; font-weight: 600; cursor: pointer;
+    color: #eceef2; background: #33363d;
+  }
+  button.btn.main { color: #fff; background: linear-gradient(135deg, #ff8a55, #e8532b); }
+  button.btn:disabled { opacity: .45; cursor: default; }
+  button.link { background: none; border: 0; color: #a9adb6; font: inherit; cursor: pointer; text-decoration: underline; padding: 0; }
+  .ask { border-color: #ff6a35; background: #2a211d; display: none; }
+  .ask.on { display: block; }
+  .ask p { white-space: pre-wrap; margin-bottom: 10px; }
+  .log {
+    background: #0e0f11; border: 1px solid #2c2e33; border-radius: 8px; padding: 8px 10px; min-height: 120px;
+    max-height: 330px; overflow-y: auto; font: 11.5px/1.5 "Cascadia Mono", Consolas, monospace; color: #c9ccd3;
+    white-space: pre-wrap; word-break: break-word; user-select: text;
+  }
+  .log .bad { color: #ff8a6a; }
+  .log .good { color: #3ccf7a; }
+  footer { display: flex; align-items: center; gap: 10px; padding: 12px 22px 18px; border-top: 1px solid #24262b; }
+  footer .err { flex: 1; }
+</style>
+</head>
+<body>
+  <header>
+    <img src="logo.png" alt="">
+    <h1 id="title">Set up Freefall</h1>
+  </header>
+  <nav id="nav">
+    <button data-page="0">1. Model</button>
+    <button data-page="1">2. Key</button>
+    <button data-page="2">3. Privacy</button>
+    <button data-page="3">4. Test</button>
+  </nav>
+  <main>
+    <section id="p0">
+      <h2>Which model plans for you?</h2>
+      <p class="lead">Freefall shows it your screen and it decides each click. You can change this later in Settings.</p>
+      <div class="providers" id="providers"></div>
+      <label class="field" id="modelBox">Model
+        <input class="text" id="model" spellcheck="false" autocomplete="off">
+      </label>
+      <div id="localBox" style="display:none">
+        <label class="field">Model on this PC
+          <div class="row">
+            <select id="localModel"></select>
+            <button class="btn" id="check">Check again</button>
+          </div>
+        </label>
+        <p class="muted" id="localNote"></p>
+      </div>
+    </section>
+
+    <section id="p1">
+      <h2 id="keyTitle">Your API key</h2>
+      <p class="lead" id="keyHint"></p>
+      <div class="card saved" id="keySaved" style="display:none">
+        <span class="ok">Key saved</span>
+        <button class="btn" id="replace">Replace</button>
+        <button class="btn" id="remove">Remove</button>
+      </div>
+      <label class="field" id="keyBox">Paste the key
+        <input class="text" type="password" id="key" spellcheck="false" autocomplete="off">
+      </label>
+      <p class="muted">Saved in Windows Credential Manager on this PC only. Freefall gives it only to the brain it starts, never to a web page.</p>
+    </section>
+
+    <section id="p2">
+      <h2>What leaves your computer</h2>
+      <div class="card" id="sendCard">
+        <h3 id="sendTitle"></h3>
+        <ul id="sendList">
+          <li>Pictures of your screen while a run lasts</li>
+          <li>What you type or say to Freefall</li>
+          <li>The text of the app you use: button names, labels, field text</li>
+        </ul>
+        <p class="muted" style="margin-top:8px">Password fields are never read or acted on.</p>
+      </div>
+      <div class="card">
+        <h3>Stays on this PC</h3>
+        <ul>
+          <li>Your API keys, settings and logs</li>
+          <li>Everything, when the model runs on this PC</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>You stay in charge</h3>
+        <ul>
+          <li>Nothing is sent before you say yes. Freefall asks again when the receiver changes.</li>
+          <li>Press Esc twice to stop everything.</li>
+          <li>Esc twice may not reach Freefall while a window running as administrator has focus. Click another window first.</li>
+        </ul>
+      </div>
+    </section>
+
+    <section id="p3">
+      <h2>Try it on your screen</h2>
+      <p class="lead">A dry run: Freefall looks at your screen and says what it would do. It clicks and types nothing.</p>
+      <label class="field">What should it try?
+        <div class="row">
+          <input class="text" id="prompt" maxlength="500" placeholder="Open Notepad and type hello" spellcheck="false" autocomplete="off">
+          <button class="btn main" id="run">Run test</button>
+        </div>
+      </label>
+      <div class="card ask" id="ask">
+        <p id="question"></p>
+        <div class="row" style="justify-content:flex-end">
+          <span></span>
+          <button class="btn" id="deny">Don't share</button>
+          <button class="btn main" id="accept">Accept</button>
+        </div>
+      </div>
+      <div class="log" id="log"></div>
+    </section>
+  </main>
+  <footer>
+    <span class="err" id="error"></span>
+    <button class="btn" id="back">Back</button>
+    <button class="btn main" id="next">Next</button>
+  </footer>
+  <script src="setup.js"></script>
+</body>
+</html>

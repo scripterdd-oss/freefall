@@ -1149,10 +1149,12 @@ dependencies = [
  "freefall-client-core",
  "freefall-windows",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
  "tauri-plugin-single-instance",
+ "windows 0.62.2",
 ]
 
 [[package]]

@@ -3,29 +3,50 @@
 //! A tray icon and a small popover around the Windows client. It starts and
 //! stops the brain the same way `freefall-windows` does (the bundled Python,
 //! a fresh owner token, the next free port when another program holds 8765)
-//! and can start itself at sign-in. Sessions, consent, voice and the overlay
-//! come in later steps; nothing here shares the screen.
+//! and can start itself at sign-in.
+//!
+//! The setup window picks the model, keeps its API key in Windows
+//! Credential Manager, says what leaves the PC and runs one dry run on the
+//! real screen. The brain gets the model as `--app-provider` and the key in
+//! its own environment, as from the Mac app. Voice, drive mode and the
+//! overlay come in later steps.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod creds;
+mod local;
+mod settings;
+mod test_run;
+
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use freefall_client_core::disclosure;
 use freefall_client_core::owner::{self, Place};
 use freefall_client_core::protocol::DEFAULT_BRAIN_URL;
 use freefall_client_core::transport;
 use freefall_windows::brain::{self, StartedBrain};
 use serde::Serialize;
+use settings::{PROVIDERS, Provider, Settings};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, PhysicalPosition, RunEvent, WebviewWindow, WindowEvent, Wry};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent, Wry,
+};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 
 const POPOVER: &str = "popover";
+const SETUP: &str = "setup";
 const TRAY: &str = "main";
 /// Given by the sign-in entry, so a start at sign-in stays in the tray.
 const AUTOSTART_ARG: &str = "--autostart";
+/// Tells the brain which key variables the app put in its environment
+/// (names only), as the Mac app does.
+const APP_KEYS_ENV: &str = "FREEFALL_APP_KEYS";
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -42,9 +63,10 @@ struct Brain {
     phase: Phase,
     started: Option<StartedBrain>,
     url: Option<String>,
-    /// The token the brain proves to this app's sessions (later steps).
-    #[allow(dead_code)]
+    /// The token the brain proves to this app's sessions.
     owner_token: Option<String>,
+    /// The model it was started with.
+    spec: Option<String>,
     /// Why the last start failed or the brain stopped, or a port note.
     note: Option<String>,
 }
@@ -52,13 +74,21 @@ struct Brain {
 #[derive(Default)]
 struct App {
     brain: Mutex<Brain>,
+    settings: Mutex<Settings>,
     /// When the popover last hid on losing focus: a click on the tray icon
     /// takes the focus first, and must not show it again at once.
     hidden_at: Mutex<Option<Instant>>,
+    /// The setup's test run: busy, and where the consent answer goes.
+    testing: AtomicBool,
+    answer: Mutex<Option<Sender<bool>>>,
 }
 
 struct Menus {
     autostart: CheckMenuItem<Wry>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[derive(Serialize)]
@@ -68,6 +98,8 @@ struct Status {
     note: Option<String>,
     autostart: bool,
     version: &'static str,
+    /// "OpenRouter, anthropic/claude-haiku-5.5"
+    model: String,
 }
 
 /// The brain's Python: the bundled one in an install; in a development
@@ -85,10 +117,19 @@ fn brain_python() -> Result<PathBuf, String> {
     Err("No brain is installed next to this app.".into())
 }
 
-/// Start a brain this app owns, as `brain::ensure` does for the CLI. A brain
-/// someone else runs is not used: the app's sessions need one that proves
-/// its token.
-fn start_brain() -> Result<(StartedBrain, String, String, Option<String>), String> {
+/// Start a brain this app owns, as `brain::ensure` does for the CLI, with
+/// the model the settings name and its key. A brain someone else runs is
+/// not used: the app's sessions need one that proves its token.
+fn start_brain(s: &Settings) -> Result<(StartedBrain, String, String, Option<String>), String> {
+    settings::check(s)?;
+    let p = s.provider();
+    let key = match p.key_env {
+        Some(env) => match creds::load(env) {
+            Some(k) if !k.is_empty() => Some((env, k)),
+            _ => return Err(format!("Add your {} key in Settings first.", p.name)),
+        },
+        None => None,
+    };
     let python = brain_python()?;
     let asked = transport::loopback_addr(DEFAULT_BRAIN_URL)?;
     match owner::place(asked, &|a| owner::listener(a, Duration::from_secs(1)))? {
@@ -98,15 +139,29 @@ fn start_brain() -> Result<(StartedBrain, String, String, Option<String>), Strin
         )),
         Place::Start { addr, moved } => {
             let token = owner::random_hex()?;
-            let started = StartedBrain::start(brain::command(&python, addr, &token), addr, brain::START_WAIT)?;
+            let mut cmd = brain::command(&python, addr, &token);
+            cmd.arg("--app-provider").arg(s.spec());
+            if let Some((env, k)) = key {
+                cmd.env(env, k).env(APP_KEYS_ENV, env);
+            }
+            let started = StartedBrain::start(cmd, addr, brain::START_WAIT)?;
             Ok((started, owner::url(addr), token, moved))
         }
     }
 }
 
+fn model_label(s: &Settings) -> String {
+    let p = s.provider();
+    if p.vendor == "fake" {
+        "Demo (no key, nothing leaves this PC)".into()
+    } else {
+        format!("{}, {}", p.name, s.model())
+    }
+}
+
 fn status(app: &AppHandle) -> Status {
     let state = app.state::<App>();
-    let mut b = state.brain.lock().unwrap_or_else(|e| e.into_inner());
+    let mut b = lock(&state.brain);
     // A brain that exited on its own: say why, once.
     if let Some(started) = b.started.as_mut()
         && let Some(why) = started.exited()
@@ -115,6 +170,7 @@ fn status(app: &AppHandle) -> Status {
         b.phase = Phase::Stopped;
         b.url = None;
         b.owner_token = None;
+        b.spec = None;
         b.note = Some(why.lines().last().unwrap_or("The brain stopped.").to_string());
     }
     Status {
@@ -123,6 +179,7 @@ fn status(app: &AppHandle) -> Status {
         note: b.note.clone(),
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
         version: env!("CARGO_PKG_VERSION"),
+        model: model_label(&lock(&state.settings)),
     }
 }
 
@@ -137,52 +194,77 @@ fn set_tooltip(app: &AppHandle, phase: Phase) {
     }
 }
 
-fn begin_start(app: &AppHandle) {
+/// Start the brain and wait for it. Ok at once when it runs; waits for a
+/// start already under way.
+fn start_blocking(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<App>();
     {
-        let state = app.state::<App>();
-        let mut b = state.brain.lock().unwrap_or_else(|e| e.into_inner());
-        if b.phase != Phase::Stopped {
-            return;
+        let mut b = lock(&state.brain);
+        match b.phase {
+            Phase::Running => return Ok(()),
+            Phase::Starting => {
+                drop(b);
+                loop {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let b = lock(&state.brain);
+                    match b.phase {
+                        Phase::Starting => continue,
+                        Phase::Running => return Ok(()),
+                        Phase::Stopped => return Err(b.note.clone().unwrap_or("The brain did not start.".into())),
+                    }
+                }
+            }
+            Phase::Stopped => {
+                b.phase = Phase::Starting;
+                b.note = None;
+            }
         }
-        b.phase = Phase::Starting;
-        b.note = None;
     }
     set_tooltip(app, Phase::Starting);
+    let s = lock(&state.settings).clone();
+    let result = start_brain(&s);
+    let mut b = lock(&state.brain);
+    let outcome = match result {
+        Ok((started, url, token, moved)) => {
+            b.started = Some(started);
+            b.url = Some(url);
+            b.owner_token = Some(token);
+            b.spec = Some(s.spec());
+            b.note = moved;
+            b.phase = Phase::Running;
+            Ok(())
+        }
+        Err(e) => {
+            b.phase = Phase::Stopped;
+            b.note = Some(e.clone());
+            Err(e)
+        }
+    };
+    let phase = b.phase;
+    drop(b);
+    set_tooltip(app, phase);
+    outcome
+}
+
+fn begin_start(app: &AppHandle) {
     let app = app.clone();
     // Starting waits for the brain to listen (up to a minute): off the UI thread.
     std::thread::spawn(move || {
-        let result = start_brain();
-        let state = app.state::<App>();
-        let mut b = state.brain.lock().unwrap_or_else(|e| e.into_inner());
-        match result {
-            Ok((started, url, token, moved)) => {
-                b.started = Some(started);
-                b.url = Some(url);
-                b.owner_token = Some(token);
-                b.note = moved;
-                b.phase = Phase::Running;
-            }
-            Err(e) => {
-                b.phase = Phase::Stopped;
-                b.note = Some(e);
-            }
-        }
-        let phase = b.phase;
-        drop(b);
-        set_tooltip(&app, phase);
+        let _ = start_blocking(&app);
     });
 }
 
 fn stop(app: &AppHandle) {
     let started = {
         let state = app.state::<App>();
-        let mut b = state.brain.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = lock(&state.brain);
         if b.phase == Phase::Starting {
             return;
         }
         b.phase = Phase::Stopped;
         b.url = None;
         b.owner_token = None;
+        b.spec = None;
         b.note = None;
         b.started.take()
     };
@@ -232,15 +314,46 @@ fn toggle_popover(app: &AppHandle, near: Option<PhysicalPosition<f64>>) {
         let _ = window.hide();
         return;
     }
-    let just_hidden = app
-        .state::<App>()
-        .hidden_at
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+    let just_hidden = lock(&app.state::<App>().hidden_at).is_some_and(|t| t.elapsed() < Duration::from_millis(300));
     if !just_hidden {
         show_popover(&window, near);
     }
+}
+
+/// The setup window: the first-run pages, and Settings later. Made on its
+/// own thread: on Windows a window made in a command or an event handler
+/// never draws (wry #583).
+fn open_setup(app: &AppHandle) {
+    if let Some(popover) = app.get_webview_window(POPOVER) {
+        let _ = popover.hide();
+    }
+    let app = app.clone();
+    std::thread::spawn(move || show_setup(&app));
+}
+
+fn show_setup(app: &AppHandle) {
+    let title = if lock(&app.state::<App>().settings).onboarded {
+        "Freefall settings"
+    } else {
+        "Freefall setup"
+    };
+    let window = match app.get_webview_window(SETUP) {
+        Some(w) => w,
+        None => match WebviewWindowBuilder::new(app, SETUP, WebviewUrl::App("setup.html".into()))
+            .title(title)
+            .inner_size(560.0, 720.0)
+            .resizable(false)
+            .maximizable(false)
+            .center()
+            .build()
+        {
+            Ok(w) => w,
+            Err(_) => return,
+        },
+    };
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
 }
 
 #[tauri::command]
@@ -275,6 +388,187 @@ fn hide_popover(app: AppHandle) {
     }
 }
 
+#[tauri::command]
+fn open_settings(app: AppHandle) {
+    open_setup(&app);
+}
+
+/// A provider as the setup shows it: never the key, only whether one is saved.
+#[derive(Serialize)]
+struct ProviderView {
+    #[serde(flatten)]
+    provider: &'static Provider,
+    key_saved: bool,
+}
+
+#[derive(Serialize)]
+struct SetupState {
+    providers: Vec<ProviderView>,
+    provider: String,
+    model: String,
+    onboarded: bool,
+}
+
+#[tauri::command]
+fn get_setup(app: AppHandle) -> SetupState {
+    let s = lock(&app.state::<App>().settings).clone();
+    SetupState {
+        providers: PROVIDERS
+            .iter()
+            .map(|p| ProviderView {
+                provider: p,
+                key_saved: p.key_env.is_some_and(creds::saved),
+            })
+            .collect(),
+        provider: s.provider,
+        model: s.model,
+        onboarded: s.onboarded,
+    }
+}
+
+/// Save the model and, when given, its key. A running brain restarts when
+/// its model or key changed, so the next run uses them.
+#[tauri::command]
+fn save_setup(app: AppHandle, provider: String, model: String, key: Option<String>) -> Result<(), String> {
+    let state = app.state::<App>();
+    let mut next = lock(&state.settings).clone();
+    next.provider = provider;
+    next.model = model.trim().to_string();
+    settings::check(&next)?;
+    let p = next.provider();
+    let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    if let (Some(env), Some(k)) = (p.key_env, &key) {
+        if k.len() > 500 || k.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("That does not look like an API key: paste it again.".into());
+        }
+        creds::save(env, k)?;
+    }
+    if p.key_env.is_some_and(|env| !creds::saved(env)) {
+        return Err(format!("Paste your {} key.", p.name));
+    }
+    settings::save(&next)?;
+    let spec = next.spec();
+    *lock(&state.settings) = next;
+    let restart = {
+        let b = lock(&state.brain);
+        b.phase == Phase::Running && (b.spec.as_deref() != Some(spec.as_str()) || key.is_some())
+    };
+    if restart && !state.testing.load(Ordering::SeqCst) {
+        stop(&app);
+        begin_start(&app);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn remove_key(app: AppHandle, provider: String) -> Result<(), String> {
+    let p = settings::provider(&provider).ok_or("Pick a model service.")?;
+    if let Some(env) = p.key_env {
+        creds::remove(env)?;
+        // A brain started with that key keeps it in memory: stop it.
+        let state = app.state::<App>();
+        if lock(&state.settings).provider == p.name && !state.testing.load(Ordering::SeqCst) {
+            stop(&app);
+        }
+    }
+    Ok(())
+}
+
+/// Who receives the screen with this model: None when it stays on this PC.
+#[tauri::command]
+fn recipient(provider: String, model: String) -> Option<String> {
+    let s = Settings {
+        provider,
+        model,
+        ..Settings::default()
+    };
+    disclosure::recipient(&s.spec(), &disclosure::env_base_url)
+}
+
+#[tauri::command]
+async fn local_models(vendor: String) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || local::models(&vendor))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[derive(Clone, Serialize)]
+struct TestEvent {
+    kind: &'static str,
+    text: String,
+}
+
+/// The setup's test: start the brain if needed, then one dry run on the real
+/// screen. Progress, the consent question and the end come as "test" events.
+#[tauri::command]
+fn run_test(app: AppHandle, text: String) -> Result<(), String> {
+    let text = text.trim().to_string();
+    if text.is_empty() || text.len() > 500 || text.contains(['\r', '\n']) {
+        return Err("Type what you want Freefall to try, in one short line.".into());
+    }
+    let state = app.state::<App>();
+    if state.testing.swap(true, Ordering::SeqCst) {
+        return Err("A test is already running.".into());
+    }
+    let (tx, rx) = mpsc::channel();
+    *lock(&state.answer) = Some(tx);
+    std::thread::spawn(move || {
+        let out = app.clone();
+        let send: Arc<dyn Fn(&'static str, String) + Send + Sync> = Arc::new(move |kind, text| {
+            let _ = out.emit_to(SETUP, "test", TestEvent { kind, text });
+        });
+        let result = (|| {
+            if lock(&app.state::<App>().brain).phase != Phase::Running {
+                send("line", "Starting the brain. Up to a minute the first time.".into());
+            }
+            start_blocking(&app)?;
+            let (url, token) = {
+                let state = app.state::<App>();
+                let b = lock(&state.brain);
+                (b.url.clone().ok_or("The brain stopped.")?, b.owner_token.clone())
+            };
+            let lines = send.clone();
+            let emit: test_run::Emit = Arc::new(move |e| match e {
+                test_run::Event::Line(l) => lines("line", l),
+                test_run::Event::Ask(q) => lines("ask", q),
+            });
+            test_run::dry_run(&url, token, &text, rx, emit)
+        })();
+        let state = app.state::<App>();
+        *lock(&state.answer) = None;
+        state.testing.store(false, Ordering::SeqCst);
+        match result {
+            Ok(()) => send("done", "Done. Freefall planned and did nothing on your screen.".into()),
+            Err(e) => send("error", e),
+        }
+    });
+    Ok(())
+}
+
+/// The user's answer to the consent question the test showed.
+#[tauri::command]
+fn test_answer(app: AppHandle, accept: bool) {
+    if let Some(tx) = lock(&app.state::<App>().answer).as_ref() {
+        let _ = tx.send(accept);
+    }
+}
+
+#[tauri::command]
+fn finish_setup(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<App>();
+    let mut next = lock(&state.settings).clone();
+    next.onboarded = true;
+    settings::save(&next)?;
+    *lock(&state.settings) = next;
+    if let Some(w) = app.get_webview_window(SETUP) {
+        let _ = w.close();
+    }
+    if let Some(window) = app.get_webview_window(POPOVER) {
+        show_popover(&window, None);
+    }
+    Ok(())
+}
+
 fn main() {
     let at_sign_in = std::env::args().any(|a| a == AUTOSTART_ARG);
     let app = tauri::Builder::default()
@@ -288,19 +582,32 @@ fn main() {
             MacosLauncher::LaunchAgent,
             Some(vec![AUTOSTART_ARG]),
         ))
-        .manage(App::default())
+        .manage(App {
+            settings: Mutex::new(settings::load()),
+            ..App::default()
+        })
         .invoke_handler(tauri::generate_handler![
             get_status,
             start,
             stop_brain,
             autostart,
             quit_app,
-            hide_popover
+            hide_popover,
+            open_settings,
+            get_setup,
+            save_setup,
+            remove_key,
+            recipient,
+            local_models,
+            run_test,
+            test_answer,
+            finish_setup
         ])
         .setup(move |app| {
             let handle = app.handle();
             let enabled = handle.autolaunch().is_enabled().unwrap_or(false);
             let open = MenuItem::with_id(handle, "open", "Open Freefall", true, None::<&str>)?;
+            let settings_item = MenuItem::with_id(handle, "settings", "Settings", true, None::<&str>)?;
             let start_item = MenuItem::with_id(handle, "start", "Start brain", true, None::<&str>)?;
             let stop_item = MenuItem::with_id(handle, "stop", "Stop brain", true, None::<&str>)?;
             let sign_in = CheckMenuItem::with_id(handle, "autostart", "Start at sign-in", true, enabled, None::<&str>)?;
@@ -309,7 +616,16 @@ fn main() {
             let sep2 = PredefinedMenuItem::separator(handle)?;
             let menu = Menu::with_items(
                 handle,
-                &[&open, &sep, &start_item, &stop_item, &sign_in, &sep2, &quit_item],
+                &[
+                    &open,
+                    &settings_item,
+                    &sep,
+                    &start_item,
+                    &stop_item,
+                    &sign_in,
+                    &sep2,
+                    &quit_item,
+                ],
             )?;
             app.manage(Menus {
                 autostart: sign_in.clone(),
@@ -322,6 +638,7 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => toggle_popover(app, None),
+                    "settings" => open_setup(app),
                     "start" => begin_start(app),
                     "stop" => stop(app),
                     "autostart" => {
@@ -343,9 +660,16 @@ fn main() {
                     }
                 })
                 .build(handle)?;
-            // A first launch shows where Freefall lives; a start at sign-in stays quiet.
-            if !at_sign_in && let Some(window) = handle.get_webview_window(POPOVER) {
-                show_popover(&window, None);
+            // A first launch opens the setup, later ones show where Freefall
+            // lives; a start at sign-in stays quiet.
+            if !at_sign_in {
+                if lock(&handle.state::<App>().settings).onboarded {
+                    if let Some(window) = handle.get_webview_window(POPOVER) {
+                        show_popover(&window, None);
+                    }
+                } else {
+                    open_setup(handle);
+                }
             }
             Ok(())
         })
@@ -353,24 +677,26 @@ fn main() {
             // The popover hides when it loses focus, and closing it only hides it.
             WindowEvent::Focused(false) if window.label() == POPOVER => {
                 let _ = window.hide();
-                *window
-                    .state::<App>()
-                    .hidden_at
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                *lock(&window.state::<App>().hidden_at) = Some(Instant::now());
             }
-            WindowEvent::CloseRequested { api, .. } => {
+            WindowEvent::CloseRequested { api, .. } if window.label() == POPOVER => {
                 api.prevent_close();
                 let _ = window.hide();
+            }
+            // Closing the setup while the test asks for consent is a no:
+            // nothing is shared.
+            WindowEvent::Destroyed if window.label() == SETUP => {
+                lock(&window.state::<App>().answer).take();
             }
             _ => {}
         })
         .build(tauri::generate_context!())
         .expect("Freefall could not start");
-    app.run(|app, event| {
+    app.run(|app, event| match event {
+        // Closing the setup window must not end the tray app.
+        RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         // However the app ends, the brain it started stops with it.
-        if let RunEvent::Exit = event {
-            stop(app);
-        }
+        RunEvent::Exit => stop(app),
+        _ => {}
     });
 }

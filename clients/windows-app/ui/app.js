@@ -1,4 +1,4 @@
-// The popover: shows the brain's state and starts or stops it.
+// The popover: shows the brain's state and model, starts or stops it.
 const { invoke } = window.__TAURI__.core;
 
 const $ = (id) => document.getElementById(id);
@@ -24,6 +24,7 @@ function render(s) {
   toggle.classList.toggle("stop", s.phase === "running");
   toggle.disabled = s.phase === "starting";
   $("autostart").checked = s.autostart;
+  $("model").textContent = "Model: " + s.model;
 }
 
 async function refresh() {
@@ -48,6 +49,7 @@ $("autostart").addEventListener("change", async (e) => {
   }
 });
 
+$("settings").addEventListener("click", () => invoke("open_settings"));
 $("quit").addEventListener("click", () => invoke("quit_app"));
 
 document.addEventListener("keydown", (e) => {

@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The popover: the app's own commands only.",
-  "windows": ["popover"],
+  "description": "The popover and the setup window: the app's own commands and events.",
+  "windows": ["popover", "setup"],
   "permissions": ["core:default"]
 }
