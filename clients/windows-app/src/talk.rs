@@ -239,7 +239,10 @@ fn working(drive: bool) -> &'static str {
 /// when the user allowed it and picked it. Runs with `busy` set; clears it.
 fn run(app: &AppHandle, request: Request) {
     let state = app.state::<App>();
-    let drive = lock(&state.settings).drive();
+    let (drive, seconds) = {
+        let s = lock(&state.settings);
+        (s.drive(), s.drive_seconds())
+    };
     let starting = lock(&state.brain).phase != Phase::Running;
     pill(
         app,
@@ -274,7 +277,15 @@ fn run(app: &AppHandle, request: Request) {
             Event::Confirm(summary, wait) => confirm(&out, summary, wait),
             Event::Answered => answered(&out, drive),
         });
-        test_run::run(&url, token, &request, drive, rx, Some(ASK_WAIT), emit)
+        test_run::run(
+            &url,
+            token,
+            &request,
+            drive.then_some(seconds),
+            rx,
+            Some(ASK_WAIT),
+            emit,
+        )
     })();
     *lock(&state.answer) = None;
     lock(&state.talk.asking).take();

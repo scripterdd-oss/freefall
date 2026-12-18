@@ -97,7 +97,10 @@ pub fn confirm_wait(countdown_s: f64) -> Duration {
     Duration::from_secs_f64((s - 2.0).clamp(1.0, 58.0))
 }
 
-const KEEP_FRAMES: usize = 16;
+/// Frames whose mapping a command may still name. One frame a second goes out
+/// while a task runs and a local model can plan for 20 s or more, so 16 lost
+/// the frame before its click came back. 64 matches the macOS client.
+const KEEP_FRAMES: usize = 64;
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =

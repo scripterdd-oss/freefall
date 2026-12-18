@@ -194,6 +194,9 @@ fn start_brain(s: &Settings) -> Result<(StartedBrain, String, String, Option<Str
             let mut cmd = brain::command(&python, addr, &token);
             cmd.arg("--app-provider").arg(s.spec()).arg("--stt").arg(s.stt());
             no_window(&mut cmd);
+            if p.on_this_pc() && std::env::var_os("FREEFALL_MAX_SECONDS").is_none() {
+                cmd.env("FREEFALL_MAX_SECONDS", settings::LOCAL_TASK_SECONDS.to_string());
+            }
             if !keys.is_empty() {
                 let names: Vec<&str> = keys.iter().map(|(e, _)| *e).collect();
                 cmd.env(APP_KEYS_ENV, names.join(","));
@@ -700,7 +703,7 @@ fn run_test(app: AppHandle, text: String) -> Result<(), String> {
                 // A dry run never asks before a step.
                 test_run::Event::Confirm(..) | test_run::Event::Answered => {}
             });
-            test_run::run(&url, token, &test_run::Request::Text(text), false, rx, None, emit)
+            test_run::run(&url, token, &test_run::Request::Text(text), None, rx, None, emit)
         })();
         let state = app.state::<App>();
         *lock(&state.answer) = None;

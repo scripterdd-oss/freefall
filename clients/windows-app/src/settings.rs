@@ -117,7 +117,29 @@ impl Default for Settings {
     }
 }
 
+/// A task's time on the brain when the model runs on this PC. A local model
+/// can take 20 s a step, so the brain's 120 s ends a short Drive task half
+/// way. The app's own wait is a little longer, so the brain's words arrive.
+pub const LOCAL_TASK_SECONDS: u32 = 300;
+const CLOUD_DRIVE_SECONDS: u32 = 180;
+
+impl Provider {
+    /// The model runs on this PC (Ollama, LM Studio), not the scripted demo.
+    pub fn on_this_pc(&self) -> bool {
+        matches!(self.vendor, "ollama" | "lmstudio")
+    }
+}
+
 impl Settings {
+    /// How long the app waits for a Drive task, from when it is sent.
+    pub fn drive_seconds(&self) -> u32 {
+        if self.provider().on_this_pc() {
+            LOCAL_TASK_SECONDS + 20
+        } else {
+            CLOUD_DRIVE_SECONDS
+        }
+    }
+
     pub fn provider(&self) -> &'static Provider {
         provider(&self.provider).unwrap_or(&PROVIDERS[PROVIDERS.len() - 1])
     }

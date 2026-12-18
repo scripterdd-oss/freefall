@@ -19,9 +19,6 @@ use freefall_client_core::runner::{self, Drive, FAKE_TARGET, RunHooks, Speech};
 use freefall_client_core::session::ConfirmAsk;
 use freefall_windows::win;
 
-/// How long a drive request may run, from when it is sent.
-const DRIVE_SECONDS: &str = "180";
-
 pub enum Event {
     /// A line of the run's output.
     Line(String),
@@ -56,7 +53,7 @@ pub fn run(
     url: &str,
     owner_token: Option<String>,
     request: &Request,
-    drive: bool,
+    drive: Option<u32>,
     answers: Receiver<bool>,
     wait: Option<Duration>,
     emit: Emit,
@@ -65,8 +62,9 @@ pub fn run(
     if let Request::Text(text) = request {
         args.extend(["--text", text]);
     }
-    if drive {
-        args.extend(["--seconds", DRIVE_SECONDS]);
+    let seconds = drive.map(|s| s.to_string());
+    if let Some(s) = &seconds {
+        args.extend(["--seconds", s.as_str()]);
     } else if let Request::Speech(_) = request {
         // The task's time starts when the recording is sent and includes
         // turning it into text, slower the first time a local model loads.
@@ -79,7 +77,7 @@ pub fn run(
     if a.mode != Mode::DryRun {
         return Err("a run starts from dry-run".into());
     }
-    if drive {
+    if drive.is_some() {
         a.mode = Mode::Drive;
     }
     win::init()?;
@@ -114,7 +112,7 @@ pub fn run(
     let confirm_emit = emit.clone();
     let output = move |line| emit(Event::Line(line));
     let name = freefall_windows::CLIENT_NAME;
-    if drive {
+    if drive.is_some() {
         let confirm: ConfirmAsk = Box::new(move |summary: &str, wait: Duration| {
             while answers.try_recv().is_ok() {}
             confirm_emit(Event::Confirm(summary.to_string(), wait));

@@ -156,6 +156,37 @@ fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
 }
 
 #[test]
+fn a_slow_plan_still_maps_its_frame_until_64_newer_frames() {
+    // One frame a second and a ~20 s local model: the planned frame must
+    // still be there when its command arrives. The oldest of 65 is dropped.
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    for _ in 0..64 {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect(ev::FRAME_META);
+    }
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c1", "line": "click 10 20", "frame_seq": 1, "mode": "dry-run"}]),
+    );
+    assert_eq!(r[0]["ok"], true, "{r:?}");
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c2", "line": "click 10 20", "frame_seq": 1, "mode": "dry-run"},
+            {"cmd_id": "c3", "line": "click 10 20", "frame_seq": 2, "mode": "dry-run"}
+        ]),
+    );
+    assert_eq!(r[0]["error"], "no_frame_mapping");
+    assert_eq!(r[1]["ok"], true, "{r:?}");
+}
+
+#[test]
 fn full_screen_dry_run_plans_and_posts_nothing() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);
     assert!(c.capture_once().unwrap());
