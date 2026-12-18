@@ -8,17 +8,25 @@
 //! The setup window picks the model, keeps its API key in Windows
 //! Credential Manager, says what leaves the PC and runs one dry run on the
 //! real screen. The brain gets the model as `--app-provider` and the key in
-//! its own environment, as from the Mac app. Voice, drive mode and the
-//! overlay come in later steps.
+//! its own environment, as from the Mac app.
+//!
+//! Hold to talk (talk.rs): hold the talk keys, say what you want, let go.
+//! The brain turns the recording into text (`--stt`) and plans; it stays a
+//! dry run until drive mode. Drive mode and the overlay come in later steps.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod creds;
+mod hotkey;
 mod local;
+mod mic;
 mod settings;
+mod talk;
 mod test_run;
 
-use std::path::PathBuf;
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -47,6 +55,8 @@ const AUTOSTART_ARG: &str = "--autostart";
 /// Tells the brain which key variables the app put in its environment
 /// (names only), as the Mac app does.
 const APP_KEYS_ENV: &str = "FREEFALL_APP_KEYS";
+/// No console window for the brain's Python.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -65,7 +75,7 @@ struct Brain {
     url: Option<String>,
     /// The token the brain proves to this app's sessions.
     owner_token: Option<String>,
-    /// The model it was started with.
+    /// The model and speech to text it was started with (Settings::launch).
     spec: Option<String>,
     /// Why the last start failed or the brain stopped, or a port note.
     note: Option<String>,
@@ -78,9 +88,13 @@ struct App {
     /// When the popover last hid on losing focus: a click on the tray icon
     /// takes the focus first, and must not show it again at once.
     hidden_at: Mutex<Option<Instant>>,
-    /// The setup's test run: busy, and where the consent answer goes.
-    testing: AtomicBool,
+    /// A run is under way (the setup's test or a talk request): one at a
+    /// time. `answer` is where its consent answer goes.
+    busy: AtomicBool,
     answer: Mutex<Option<Sender<bool>>>,
+    talk: talk::TalkState,
+    /// The local speech model is downloading.
+    installing: AtomicBool,
 }
 
 struct Menus {
@@ -100,6 +114,23 @@ struct Status {
     version: &'static str,
     /// "OpenRouter, anthropic/claude-haiku-5.5"
     model: String,
+    talk: TalkView,
+    /// The consent question of a talk run, for the popover to show.
+    ask: Option<String>,
+    busy: bool,
+    /// A development build with FREEFALL_TALK_WAV: the popover offers a
+    /// button that talks with that file.
+    debug_talk: bool,
+}
+
+#[derive(Serialize)]
+struct TalkView {
+    on: bool,
+    keys: String,
+    /// Why the talk keys do not work.
+    problem: Option<String>,
+    /// The last talk request and how it ended.
+    last: Option<String>,
 }
 
 /// The brain's Python: the bundled one in an install; in a development
@@ -123,13 +154,23 @@ fn brain_python() -> Result<PathBuf, String> {
 fn start_brain(s: &Settings) -> Result<(StartedBrain, String, String, Option<String>), String> {
     settings::check(s)?;
     let p = s.provider();
-    let key = match p.key_env {
-        Some(env) => match creds::load(env) {
-            Some(k) if !k.is_empty() => Some((env, k)),
+    let mut keys = Vec::new();
+    if let Some(env) = p.key_env {
+        match creds::load(env) {
+            Some(k) if !k.is_empty() => keys.push((env, k)),
             _ => return Err(format!("Add your {} key in Settings first.", p.name)),
-        },
-        None => None,
-    };
+        }
+    }
+    // Speech to text with OpenAI needs its key too (the same one when the
+    // model is OpenAI's).
+    if let Some(env) = s.stt_key()
+        && !keys.iter().any(|(e, _)| *e == env)
+    {
+        match creds::load(env) {
+            Some(k) if !k.is_empty() => keys.push((env, k)),
+            _ => return Err("Add your OpenAI key in Settings > Voice, or pick another way to hear you.".into()),
+        }
+    }
     let python = brain_python()?;
     let asked = transport::loopback_addr(DEFAULT_BRAIN_URL)?;
     match owner::place(asked, &|a| owner::listener(a, Duration::from_secs(1)))? {
@@ -140,14 +181,29 @@ fn start_brain(s: &Settings) -> Result<(StartedBrain, String, String, Option<Str
         Place::Start { addr, moved } => {
             let token = owner::random_hex()?;
             let mut cmd = brain::command(&python, addr, &token);
-            cmd.arg("--app-provider").arg(s.spec());
-            if let Some((env, k)) = key {
-                cmd.env(env, k).env(APP_KEYS_ENV, env);
+            cmd.arg("--app-provider").arg(s.spec()).arg("--stt").arg(s.stt());
+            no_window(&mut cmd);
+            if !keys.is_empty() {
+                let names: Vec<&str> = keys.iter().map(|(e, _)| *e).collect();
+                cmd.env(APP_KEYS_ENV, names.join(","));
+            }
+            for (env, k) in keys {
+                cmd.env(env, k);
             }
             let started = StartedBrain::start(cmd, addr, brain::START_WAIT)?;
             Ok((started, owner::url(addr), token, moved))
         }
     }
+}
+
+fn no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
 }
 
 fn model_label(s: &Settings) -> String {
@@ -173,13 +229,25 @@ fn status(app: &AppHandle) -> Status {
         b.spec = None;
         b.note = Some(why.lines().last().unwrap_or("The brain stopped.").to_string());
     }
+    let (phase, url, note) = (b.phase, b.url.clone(), b.note.clone());
+    drop(b);
+    let s = lock(&state.settings).clone();
     Status {
-        phase: b.phase,
-        url: b.url.clone(),
-        note: b.note.clone(),
+        phase,
+        url,
+        note,
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
         version: env!("CARGO_PKG_VERSION"),
-        model: model_label(&lock(&state.settings)),
+        model: model_label(&s),
+        talk: TalkView {
+            on: s.voice() != "off",
+            keys: hotkey::Keys::parse(&s.talk_keys).map_or(s.talk_keys.clone(), |k| k.text()),
+            problem: lock(&state.talk.problem).clone(),
+            last: lock(&state.talk.last).clone(),
+        },
+        ask: lock(&state.talk.asking).clone(),
+        busy: state.busy.load(Ordering::SeqCst),
+        debug_talk: talk::debug::enabled(),
     }
 }
 
@@ -229,7 +297,7 @@ fn start_blocking(app: &AppHandle) -> Result<(), String> {
             b.started = Some(started);
             b.url = Some(url);
             b.owner_token = Some(token);
-            b.spec = Some(s.spec());
+            b.spec = Some(s.launch());
             b.note = moved;
             b.phase = Phase::Running;
             Ok(())
@@ -383,8 +451,20 @@ fn quit_app(app: AppHandle) {
 
 #[tauri::command]
 fn hide_popover(app: AppHandle) {
+    // Putting the question away is a no: nothing is shared.
+    decline_ask(&app);
     if let Some(window) = app.get_webview_window(POPOVER) {
         let _ = window.hide();
+    }
+}
+
+/// A talk run's consent question left unanswered in the popover: no.
+fn decline_ask(app: &AppHandle) {
+    let state = app.state::<App>();
+    if lock(&state.talk.asking).is_some()
+        && let Some(tx) = lock(&state.answer).as_ref()
+    {
+        let _ = tx.send(false);
     }
 }
 
@@ -438,26 +518,39 @@ fn save_setup(app: AppHandle, provider: String, model: String, key: Option<Strin
     let p = next.provider();
     let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     if let (Some(env), Some(k)) = (p.key_env, &key) {
-        if k.len() > 500 || k.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err("That does not look like an API key: paste it again.".into());
-        }
+        check_key(k)?;
         creds::save(env, k)?;
     }
     if p.key_env.is_some_and(|env| !creds::saved(env)) {
         return Err(format!("Paste your {} key.", p.name));
     }
     settings::save(&next)?;
-    let spec = next.spec();
+    let launch = next.launch();
     *lock(&state.settings) = next;
-    let restart = {
-        let b = lock(&state.brain);
-        b.phase == Phase::Running && (b.spec.as_deref() != Some(spec.as_str()) || key.is_some())
-    };
-    if restart && !state.testing.load(Ordering::SeqCst) {
-        stop(&app);
-        begin_start(&app);
+    restart_if_changed(&app, &launch, key.is_some());
+    Ok(())
+}
+
+fn check_key(k: &str) -> Result<(), String> {
+    if k.len() > 500 || k.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("That does not look like an API key: paste it again.".into());
     }
     Ok(())
+}
+
+/// A running brain restarts when what it was started with changed (or a
+/// key it uses was replaced), so the next run uses the new settings. Not
+/// during a run.
+fn restart_if_changed(app: &AppHandle, launch: &str, new_key: bool) {
+    let state = app.state::<App>();
+    let restart = {
+        let b = lock(&state.brain);
+        b.phase == Phase::Running && (b.spec.as_deref() != Some(launch) || new_key)
+    };
+    if restart && !state.busy.load(Ordering::SeqCst) {
+        stop(app);
+        begin_start(app);
+    }
 }
 
 #[tauri::command]
@@ -467,7 +560,11 @@ fn remove_key(app: AppHandle, provider: String) -> Result<(), String> {
         creds::remove(env)?;
         // A brain started with that key keeps it in memory: stop it.
         let state = app.state::<App>();
-        if lock(&state.settings).provider == p.name && !state.testing.load(Ordering::SeqCst) {
+        let uses = {
+            let s = lock(&state.settings);
+            s.provider == p.name || s.stt_key() == Some(env)
+        };
+        if uses && !state.busy.load(Ordering::SeqCst) {
             stop(&app);
         }
     }
@@ -507,8 +604,8 @@ fn run_test(app: AppHandle, text: String) -> Result<(), String> {
         return Err("Type what you want Freefall to try, in one short line.".into());
     }
     let state = app.state::<App>();
-    if state.testing.swap(true, Ordering::SeqCst) {
-        return Err("A test is already running.".into());
+    if state.busy.swap(true, Ordering::SeqCst) {
+        return Err("A test or a talk request is already running.".into());
     }
     let (tx, rx) = mpsc::channel();
     *lock(&state.answer) = Some(tx);
@@ -531,12 +628,13 @@ fn run_test(app: AppHandle, text: String) -> Result<(), String> {
             let emit: test_run::Emit = Arc::new(move |e| match e {
                 test_run::Event::Line(l) => lines("line", l),
                 test_run::Event::Ask(q) => lines("ask", q),
+                test_run::Event::Answered => {}
             });
-            test_run::dry_run(&url, token, &text, rx, emit)
+            test_run::dry_run(&url, token, &test_run::Request::Text(text), rx, None, emit)
         })();
         let state = app.state::<App>();
         *lock(&state.answer) = None;
-        state.testing.store(false, Ordering::SeqCst);
+        state.busy.store(false, Ordering::SeqCst);
         match result {
             Ok(()) => send("done", "Done. Freefall planned and did nothing on your screen.".into()),
             Err(e) => send("error", e),
@@ -551,6 +649,212 @@ fn test_answer(app: AppHandle, accept: bool) {
     if let Some(tx) = lock(&app.state::<App>().answer).as_ref() {
         let _ = tx.send(accept);
     }
+}
+
+#[derive(Serialize)]
+struct VoiceState {
+    /// "local", "openai" or "off"
+    voice: &'static str,
+    keys: String,
+    openai_key_saved: bool,
+    /// The local model: "ready", "missing", "needs-runtime", "unavailable"
+    /// or "unknown".
+    local: String,
+    installing: bool,
+    problem: Option<String>,
+}
+
+/// `python -m freefall.cli speech-model ...`, the way the brain runs.
+fn speech_model(python: &Path, action: &str) -> Command {
+    let mut cmd = Command::new(python);
+    cmd.args([
+        "-I",
+        "-B",
+        "-m",
+        "freefall.cli",
+        "speech-model",
+        action,
+        settings::LOCAL_SPEECH,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    no_window(&mut cmd);
+    cmd
+}
+
+/// Whether the local speech model is on this PC.
+fn local_speech_status() -> String {
+    let Ok(python) = brain_python() else {
+        return "unavailable".into();
+    };
+    let Ok(out) = speech_model(&python, "status").output() else {
+        return "unknown".into();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines().map(str::trim);
+    match lines.next() {
+        Some(first @ ("unavailable" | "needs-runtime")) => first.into(),
+        Some(_) => {
+            let mine = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix(settings::LOCAL_SPEECH))
+                .map(str::trim);
+            match mine {
+                Some("ready") => "ready".into(),
+                Some(_) => "missing".into(),
+                None => "unknown".into(),
+            }
+        }
+        None => "unknown".into(),
+    }
+}
+
+#[tauri::command]
+async fn get_voice(app: AppHandle) -> VoiceState {
+    let (voice, keys, problem, installing) = {
+        let state = app.state::<App>();
+        let s = lock(&state.settings);
+        (
+            s.voice(),
+            hotkey::Keys::parse(&s.talk_keys).map_or(s.talk_keys.clone(), |k| k.text()),
+            lock(&state.talk.problem).clone(),
+            state.installing.load(Ordering::SeqCst),
+        )
+    };
+    let local = tauri::async_runtime::spawn_blocking(local_speech_status)
+        .await
+        .unwrap_or_else(|_| "unknown".into());
+    VoiceState {
+        voice,
+        keys,
+        openai_key_saved: creds::saved(settings::OPENAI_KEY),
+        local,
+        installing,
+        problem,
+    }
+}
+
+/// Save how Freefall hears you and the talk keys. The keys are registered
+/// before anything is saved: keys another app holds are refused.
+#[tauri::command]
+async fn save_voice(app: AppHandle, voice: String, keys: String, key: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || save_voice_now(&app, &voice, &keys, key))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn save_voice_now(app: &AppHandle, voice: &str, keys: &str, key: Option<String>) -> Result<String, String> {
+    if !matches!(voice, "local" | "openai" | "off") {
+        return Err("Pick how Freefall hears you.".into());
+    }
+    let keys = hotkey::Keys::parse(keys)?.text();
+    let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    if voice == "openai" {
+        if let Some(k) = &key {
+            check_key(k)?;
+            creds::save(settings::OPENAI_KEY, k)?;
+        }
+        if !creds::saved(settings::OPENAI_KEY) {
+            return Err("Paste your OpenAI key.".into());
+        }
+    }
+    let state = app.state::<App>();
+    let old = lock(&state.settings).clone();
+    let mut next = old.clone();
+    next.voice = voice.into();
+    next.talk_keys = keys.clone();
+    *lock(&state.settings) = next.clone();
+    if let Err(e) = talk::apply(app) {
+        *lock(&state.settings) = old;
+        let _ = talk::apply(app);
+        return Err(e);
+    }
+    settings::save(&next)?;
+    restart_if_changed(app, &next.launch(), key.is_some() && voice == "openai");
+    Ok(keys)
+}
+
+/// The Voice page records new talk keys: the current ones must not fire.
+#[tauri::command]
+async fn talk_pause(app: AppHandle, on: bool) {
+    let _ = tauri::async_runtime::spawn_blocking(move || talk::pause(&app, on)).await;
+}
+
+#[derive(Clone, Serialize)]
+struct SpeechEvent {
+    /// progress, ready or error
+    kind: &'static str,
+    value: f32,
+    text: String,
+}
+
+/// Download the local speech model. Progress comes as "speech" events.
+#[tauri::command]
+fn install_speech(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<App>();
+    if state.installing.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let python = match brain_python() {
+        Ok(p) => p,
+        Err(e) => {
+            state.installing.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+    };
+    std::thread::spawn(move || {
+        let send = |kind, value, text: String| {
+            let _ = app.emit_to(SETUP, "speech", SpeechEvent { kind, value, text });
+        };
+        let mut ended = None;
+        match speech_model(&python, "install").spawn() {
+            Ok(mut child) => {
+                if let Some(out) = child.stdout.take() {
+                    for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                        let line = line.trim();
+                        if let Some(p) = line.strip_prefix("progress ") {
+                            send("progress", p.parse().unwrap_or(0.0), String::new());
+                        } else if line == "ready" {
+                            ended = Some(Ok(()));
+                        } else if let Some(why) = line.strip_prefix("error ") {
+                            ended = Some(Err(why.to_string()));
+                        }
+                    }
+                }
+                let _ = child.wait();
+            }
+            Err(e) => ended = Some(Err(format!("The download did not start: {e}"))),
+        }
+        app.state::<App>().installing.store(false, Ordering::SeqCst);
+        match ended {
+            Some(Ok(())) => {
+                send("ready", 1.0, String::new());
+                // A brain started before the model was here reloads it.
+                if lock(&app.state::<App>().settings).voice() == "local" {
+                    restart_if_changed(&app, "", false);
+                }
+            }
+            Some(Err(why)) => send("error", 0.0, why),
+            None => send("error", 0.0, "The download stopped. Try again.".into()),
+        }
+    });
+    Ok(())
+}
+
+/// Development builds with FREEFALL_TALK_WAV: hold the talk keys for a
+/// moment without a keyboard. The WAV stands in for what was recorded.
+#[tauri::command]
+fn debug_talk(app: AppHandle) -> Result<(), String> {
+    if !talk::debug::enabled() {
+        return Err("Only in a development build with FREEFALL_TALK_WAV.".into());
+    }
+    std::thread::spawn(move || {
+        talk::down(&app);
+        std::thread::sleep(Duration::from_millis(1200));
+        talk::up(&app);
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -573,7 +877,13 @@ fn main() {
     let at_sign_in = std::env::args().any(|a| a == AUTOSTART_ARG);
     let app = tauri::Builder::default()
         // A second launch (the Start menu, a shortcut) shows this one's popover.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // Development builds: a second launch with this flag runs the
+            // test recording, so a test needs no click on the popover.
+            if talk::debug::enabled() && args.iter().any(|a| a == talk::debug::TALK_ARG) {
+                let _ = debug_talk(app.clone());
+                return;
+            }
             if let Some(window) = app.get_webview_window(POPOVER) {
                 show_popover(&window, None);
             }
@@ -601,6 +911,11 @@ fn main() {
             local_models,
             run_test,
             test_answer,
+            get_voice,
+            save_voice,
+            talk_pause,
+            install_speech,
+            debug_talk,
             finish_setup
         ])
         .setup(move |app| {
@@ -660,6 +975,9 @@ fn main() {
                     }
                 })
                 .build(handle)?;
+            talk::init_pill(handle);
+            // Keys another app holds: the popover and Settings > Voice say so.
+            let _ = talk::apply(handle);
             // A first launch opens the setup, later ones show where Freefall
             // lives; a start at sign-in stays quiet.
             if !at_sign_in {
@@ -674,19 +992,31 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| match event {
-            // The popover hides when it loses focus, and closing it only hides it.
+            // The popover hides when it loses focus, and closing it only
+            // hides it. A consent question in it stays until answered.
             WindowEvent::Focused(false) if window.label() == POPOVER => {
-                let _ = window.hide();
-                *lock(&window.state::<App>().hidden_at) = Some(Instant::now());
+                if lock(&window.state::<App>().talk.asking).is_none() {
+                    let _ = window.hide();
+                    *lock(&window.state::<App>().hidden_at) = Some(Instant::now());
+                }
             }
             WindowEvent::CloseRequested { api, .. } if window.label() == POPOVER => {
                 api.prevent_close();
+                decline_ask(window.app_handle());
                 let _ = window.hide();
             }
             // Closing the setup while the test asks for consent is a no:
             // nothing is shared.
             WindowEvent::Destroyed if window.label() == SETUP => {
-                lock(&window.state::<App>().answer).take();
+                let state = window.state::<App>();
+                if lock(&state.talk.asking).is_none() {
+                    lock(&state.answer).take();
+                }
+                // Talk keys paused for the Voice page come back.
+                if state.talk.paused() {
+                    let app = window.app_handle().clone();
+                    std::thread::spawn(move || talk::pause(&app, false));
+                }
             }
             _ => {}
         })

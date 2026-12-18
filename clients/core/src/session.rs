@@ -289,6 +289,27 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
+    /// A push to talk recording in place of typed text: 24 kHz mono PCM16
+    /// (little-endian) as audio frames, then `input.audio.end`. The brain
+    /// transcribes it and starts the task. `pointer`: where the pointer was
+    /// when the talk keys were released, in global screen pixels.
+    pub fn send_speech(&mut self, pcm: &[u8], pointer: Option<(f64, f64)>) -> Result<(), String> {
+        if pcm.is_empty() || pcm.len() % 2 != 0 {
+            return Err("a recording is PCM16: an even, non-zero number of bytes".into());
+        }
+        // 100 ms a frame. Audio frames keep their own count: the brain
+        // orders screen frames only.
+        for (i, chunk) in pcm.chunks(SPEECH_FRAME_BYTES).enumerate() {
+            let frame = media::encode(MediaKind::AudioIn, self.now(), i as u32 + 1, chunk);
+            self.t.send_binary(frame)?;
+        }
+        let data = match pointer {
+            Some((x, y)) => json!({ "pointer": { "x": x, "y": y } }),
+            None => json!({}),
+        };
+        self.send(ev::INPUT_AUDIO_END, &data)
+    }
+
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
@@ -785,6 +806,9 @@ impl<T: Transport> Drop for Client<T> {
         let _ = self.release_input();
     }
 }
+
+/// 100 ms of 24 kHz mono PCM16: one audio frame of [`Client::send_speech`].
+pub const SPEECH_FRAME_BYTES: usize = 4800;
 
 #[cfg(test)]
 mod tests {

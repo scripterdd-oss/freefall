@@ -35,10 +35,29 @@ What it does today:
      words and file (`~/.freefall/client-consent.json`), the same as the
      terminal client; Accept and Don't share stand in for Enter and n.
      Closing the window while it asks is a no.
-- Settings live in `%APPDATA%\Freefall\settings.json` (the model only).
+- Hold to talk: hold Ctrl+Space anywhere, talk, let go.
+  - The keys are a Windows hotkey, so Ctrl+Space is taken from other apps
+    while Freefall runs. Settings > Voice changes them (one key plus Ctrl,
+    Alt, Shift or Win, or F13 to F24 alone). Esc while holding drops the
+    recording.
+  - The microphone (the Windows default recording device) is recorded in
+    the app only, at most 115 seconds. Nothing is sent until you let go and
+    the consent question, which names who hears your voice, is answered.
+  - The brain turns the recording into text and plans the task. Speech to
+    text is local (parakeet, about 670 MB, installed from Settings > Voice
+    into `~/.freefall/models`) or OpenAI when the OpenAI key is saved. Voice
+    can also be off.
+  - A small pill at the bottom of the screen says what happens: Listening,
+    Heard, Thinking, then how many steps were planned. It never takes the
+    focus and is left out of every screen capture.
+  - The popover shows the last thing you said and what came of it.
+  - Esc twice cannot reach Freefall while an administrator window has the
+    focus. Click a normal window first.
+- Settings live in `%APPDATA%\Freefall\settings.json` (the model, the
+  voice and the talk keys).
 
-Nothing acts on the screen yet. Voice, drive mode and the overlay come in
-later steps.
+Every request is still a dry run: nothing is clicked or typed. Drive mode and
+the overlay come in later steps.
 
 ## Build and run (development)
 
@@ -56,3 +75,16 @@ C:\ft\debug\freefall-app.exe
 
 An installed app uses `brain\python\python.exe` next to it and ignores
 `FREEFALL_PYTHON`.
+
+### Testing hold to talk without a microphone
+
+Development builds only (release builds ignore these):
+
+- `FREEFALL_TALK_WAV=C:\path\to\speech.wav` (24 kHz mono 16-bit) replaces
+  what the microphone recorded with the file.
+- With it set, a second launch with `--debug-talk` runs one talk request
+  (down, 1.2 s, up), so a test needs no keys and no clicks:
+  `freefall-app.exe --debug-talk`.
+- `FREEFALL_PILL_IN_CAPTURES=1` leaves the pill in screen captures, for
+  screenshots of it.
+- Each brain line of a talk run is printed to stderr as `talk: ...`.

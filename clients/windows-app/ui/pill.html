@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Freefall voice</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; background: transparent; overflow: hidden; }
+  body {
+    font: 13px/1.3 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    display: flex; align-items: center; justify-content: center; padding: 6px;
+    user-select: none; -webkit-user-select: none; cursor: default;
+  }
+  .pill {
+    display: flex; align-items: center; gap: 10px; max-width: 100%;
+    padding: 9px 16px 9px 12px; border-radius: 999px;
+    background: rgba(23, 24, 27, .94); border: 1px solid #34373e; color: #eceef2;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, .35);
+  }
+  .icon { width: 26px; height: 26px; flex: none; display: flex; align-items: center; justify-content: center; gap: 3px; }
+  .text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+  /* Listening: five bars that follow the voice. */
+  .bar { width: 3px; height: 4px; border-radius: 2px; background: #ff6a35; transition: height .08s; }
+  /* Thinking: a ring. */
+  .ring { width: 16px; height: 16px; border-radius: 50%; border: 2px solid #4a4d55; border-top-color: #ff8a55; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .dot { width: 10px; height: 10px; border-radius: 50%; }
+  .done .dot { background: #3ccf7a; }
+  .error .dot { background: #ff8a6a; }
+  .hint .dot { background: #8b8f98; }
+  .error .text { color: #ffb08a; }
+</style>
+</head>
+<body>
+  <div class="pill" id="pill">
+    <div class="icon" id="icon"></div>
+    <div class="text" id="text"></div>
+  </div>
+  <script src="pill.js"></script>
+</body>
+</html>

@@ -43,6 +43,19 @@
   }
   .switch input:checked + span { background: #ff6a35; }
   .switch input:checked + span::after { transform: translateX(14px); }
+  kbd {
+    font: 600 11.5px/1 "Segoe UI", system-ui, sans-serif; color: #eceef2; padding: 4px 7px; border-radius: 5px;
+    background: #2c2e33; border: 1px solid #3a3d44; border-bottom-width: 2px;
+  }
+  .talk-line { display: flex; align-items: center; gap: 5px; font-weight: 600; flex-wrap: wrap; }
+  .last { white-space: pre-line; word-break: normal; }
+  .ask { border-color: #ff6a35; background: #2a211d; display: flex; flex-direction: column; gap: 10px; flex: 1; min-height: 0; }
+  .ask h2 { font-size: 14px; font-weight: 600; }
+  .ask .q { white-space: pre-wrap; overflow-y: auto; flex: 1; min-height: 0; color: #d6d8dd; font-size: 12.5px; user-select: text; }
+  .ask .buttons { display: flex; gap: 8px; }
+  .ask .buttons button { flex: 1; margin-top: 0; }
+  body.asking #brain, body.asking #talk, body.asking #sign-in { display: none; }
+  body:not(.asking) #ask { display: none; }
   footer { margin-top: auto; display: flex; justify-content: space-between; }
   footer button { background: none; border: 0; color: #8b8f98; font: inherit; cursor: pointer; padding: 2px 4px; }
   footer button:hover { color: #eceef2; }
@@ -60,7 +73,20 @@
     <div class="sub" id="model"></div>
     <button class="main" id="toggle">Start brain</button>
   </div>
-  <div class="card">
+  <div class="card" id="talk">
+    <div class="talk-line" id="talkLine"></div>
+    <div class="sub last" id="talkSub"></div>
+    <button class="main stop" id="debugTalk" style="display:none">Talk with the test recording</button>
+  </div>
+  <div class="card ask" id="ask">
+    <h2>Share your screen and voice?</h2>
+    <div class="q" id="question"></div>
+    <div class="buttons">
+      <button class="main stop" id="deny">Don't share</button>
+      <button class="main" id="accept">Accept</button>
+    </div>
+  </div>
+  <div class="card" id="sign-in">
     <label class="row">Start at sign-in
       <span class="switch"><input type="checkbox" id="autostart"><span></span></span>
     </label>

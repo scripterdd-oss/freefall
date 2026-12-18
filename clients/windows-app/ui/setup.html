@@ -72,6 +72,17 @@
   }
   .log .bad { color: #ff8a6a; }
   .log .good { color: #3ccf7a; }
+  .voices { grid-template-columns: 1fr; }
+  .keys { display: flex; gap: 5px; align-items: center; min-height: 36px; padding: 4px 10px; border-radius: 7px; border: 1px solid #34373e; background: #111214; }
+  .keys.capture { border-color: #ff6a35; color: #a9adb6; }
+  kbd {
+    font: 600 12px/1 "Segoe UI", system-ui, sans-serif; color: #eceef2; padding: 5px 8px; border-radius: 6px;
+    background: #2c2e33; border: 1px solid #3a3d44; border-bottom-width: 2px;
+  }
+  .sub-label { font-size: 12px; color: #a9adb6; }
+  .progress { height: 6px; border-radius: 3px; background: #2c2e33; overflow: hidden; margin-top: 10px; display: none; }
+  .progress.on { display: block; }
+  .progress div { height: 100%; width: 0; background: linear-gradient(90deg, #ff8a55, #e8532b); transition: width .3s; }
   footer { display: flex; align-items: center; gap: 10px; padding: 12px 22px 18px; border-top: 1px solid #24262b; }
   footer .err { flex: 1; }
 </style>
@@ -84,8 +95,9 @@
   <nav id="nav">
     <button data-page="0">1. Model</button>
     <button data-page="1">2. Key</button>
-    <button data-page="2">3. Privacy</button>
-    <button data-page="3">4. Test</button>
+    <button data-page="2">3. Voice</button>
+    <button data-page="3">4. Privacy</button>
+    <button data-page="4">5. Test</button>
   </nav>
   <main>
     <section id="p0">
@@ -121,6 +133,35 @@
     </section>
 
     <section id="p2">
+      <h2>Talk to Freefall</h2>
+      <p class="lead">Hold the talk keys anywhere, say what you want, then let go. Freefall records only while you hold them.</p>
+      <label class="field">Talk keys
+        <div class="row">
+          <div class="keys" id="keys"></div>
+          <button class="btn" id="changeKeys">Change</button>
+        </div>
+      </label>
+      <p class="muted" id="keysNote">Other apps don't get these keys while Freefall runs. Esc while holding cancels.</p>
+      <span class="sub-label">How Freefall hears you</span>
+      <div class="providers voices" id="voices">
+        <label class="provider"><input type="radio" name="voice" value="local" aria-label="On this PC"><b>On this PC</b><small>Your voice never leaves this PC. One download, 670 MB.</small></label>
+        <label class="provider"><input type="radio" name="voice" value="openai" aria-label="OpenAI"><b>OpenAI</b><small>No download. Your recording goes to OpenAI to become text.</small></label>
+        <label class="provider"><input type="radio" name="voice" value="off" aria-label="Off"><b>Off</b><small>No talk keys. Freefall never records you.</small></label>
+      </div>
+      <div class="card" id="localCard" style="display:none">
+        <div class="saved"><span id="localStatus">Checking the speech model...</span><button class="btn main" id="install" style="display:none">Download</button></div>
+        <div class="progress" id="progress"><div id="bar"></div></div>
+      </div>
+      <div id="openaiCard" style="display:none">
+        <div class="card saved" id="openaiSaved"><span class="ok">OpenAI key saved</span><button class="btn" id="openaiReplace">Replace</button></div>
+        <label class="field" id="openaiBox">Paste your OpenAI key
+          <input class="text" type="password" id="openaiKey" spellcheck="false" autocomplete="off">
+        </label>
+        <p class="muted" style="margin-top:6px">The same key as the OpenAI model. Saved in Windows Credential Manager on this PC only.</p>
+      </div>
+    </section>
+
+    <section id="p3">
       <h2>What leaves your computer</h2>
       <div class="card" id="sendCard">
         <h3 id="sendTitle"></h3>
@@ -130,6 +171,10 @@
           <li>The text of the app you use: button names, labels, field text</li>
         </ul>
         <p class="muted" style="margin-top:8px">Password fields are never read or acted on.</p>
+      </div>
+      <div class="card">
+        <h3>Your voice</h3>
+        <p id="voiceLine"></p>
       </div>
       <div class="card">
         <h3>Stays on this PC</h3>
@@ -148,7 +193,7 @@
       </div>
     </section>
 
-    <section id="p3">
+    <section id="p4">
       <h2>Try it on your screen</h2>
       <p class="lead">A dry run: Freefall looks at your screen and says what it would do. It clicks and types nothing.</p>
       <label class="field">What should it try?

@@ -85,7 +85,17 @@ pub struct Settings {
     pub model: String,
     /// The setup ran to the end once.
     pub onboarded: bool,
+    /// Speech to text for hold to talk: "local", "openai" or "off".
+    pub voice: String,
+    /// The hold to talk shortcut, like "Ctrl+Space".
+    pub talk_keys: String,
 }
+
+/// Speech to text on this PC: the brain's default on-device model.
+pub const LOCAL_SPEECH: &str = "parakeet:v3";
+/// Hosted speech to text, with the user's OpenAI key.
+pub const OPENAI_SPEECH: &str = "openai:gpt-4o-mini-transcribe";
+pub const OPENAI_KEY: &str = "OPENAI_API_KEY";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -93,6 +103,8 @@ impl Default for Settings {
             provider: "Demo".into(),
             model: String::new(),
             onboarded: false,
+            voice: "local".into(),
+            talk_keys: crate::hotkey::DEFAULT_KEYS.into(),
         }
     }
 }
@@ -113,6 +125,34 @@ impl Settings {
     /// `vendor:model`, as the brain's `--app-provider` takes it.
     pub fn spec(&self) -> String {
         format!("{}:{}", self.provider().vendor, self.model())
+    }
+
+    /// "local", "openai" or "off"; anything else is "local".
+    pub fn voice(&self) -> &'static str {
+        match self.voice.as_str() {
+            "openai" => "openai",
+            "off" => "off",
+            _ => "local",
+        }
+    }
+
+    /// The brain's `--stt`.
+    pub fn stt(&self) -> &'static str {
+        match self.voice() {
+            "openai" => OPENAI_SPEECH,
+            "off" => "off",
+            _ => LOCAL_SPEECH,
+        }
+    }
+
+    /// The key the speech to text needs besides the model's, if any.
+    pub fn stt_key(&self) -> Option<&'static str> {
+        (self.voice() == "openai").then_some(OPENAI_KEY)
+    }
+
+    /// What a brain is started with: when it changes, the brain restarts.
+    pub fn launch(&self) -> String {
+        format!("{} stt={}", self.spec(), self.stt())
     }
 }
 
@@ -161,6 +201,21 @@ mod tests {
         };
         assert_eq!(s.spec(), "openrouter:anthropic/claude-haiku-5.5");
         assert_eq!(Settings::default().spec(), "fake:demo");
+    }
+
+    #[test]
+    fn voice_picks_the_speech_to_text_and_its_key() {
+        let mut s = Settings::default();
+        assert_eq!((s.stt(), s.stt_key()), (LOCAL_SPEECH, None));
+        s.voice = "openai".into();
+        assert_eq!((s.stt(), s.stt_key()), (OPENAI_SPEECH, Some(OPENAI_KEY)));
+        s.voice = "off".into();
+        assert_eq!(s.stt(), "off");
+        s.voice = "--stt=evil".into();
+        assert_eq!(s.stt(), LOCAL_SPEECH, "only known values reach the brain");
+        // An older settings file has no voice: the default.
+        let old: Settings = serde_json::from_str(r#"{"provider":"Demo","model":"","onboarded":true}"#).unwrap();
+        assert_eq!((old.voice(), old.talk_keys.as_str()), ("local", "Ctrl+Space"));
     }
 
     #[test]
