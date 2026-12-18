@@ -1,0 +1,58 @@
+// The popover: shows the brain's state and starts or stops it.
+const { invoke } = window.__TAURI__.core;
+
+const $ = (id) => document.getElementById(id);
+const PHASE = {
+  stopped: "Brain stopped",
+  starting: "Starting the brain",
+  running: "Brain running",
+};
+let phase = "stopped";
+
+function render(s) {
+  phase = s.phase;
+  $("ver").textContent = "v" + s.version;
+  $("brain").className = "card " + s.phase;
+  $("phase").textContent = PHASE[s.phase];
+  const detail = $("detail");
+  detail.classList.toggle("note", Boolean(s.note) && s.phase === "stopped");
+  if (s.note) detail.textContent = s.note;
+  else if (s.url) detail.textContent = s.url;
+  else detail.textContent = s.phase === "starting" ? "Up to a minute the first time." : "Starts on this computer.";
+  const toggle = $("toggle");
+  toggle.textContent = s.phase === "running" ? "Stop brain" : "Start brain";
+  toggle.classList.toggle("stop", s.phase === "running");
+  toggle.disabled = s.phase === "starting";
+  $("autostart").checked = s.autostart;
+}
+
+async function refresh() {
+  try {
+    render(await invoke("get_status"));
+  } catch (e) {
+    $("detail").textContent = String(e);
+  }
+}
+
+$("toggle").addEventListener("click", async () => {
+  await invoke(phase === "running" ? "stop_brain" : "start");
+  refresh();
+});
+
+$("autostart").addEventListener("change", async (e) => {
+  try {
+    e.target.checked = await invoke("autostart", { on: e.target.checked });
+  } catch (err) {
+    $("detail").textContent = String(err);
+    refresh();
+  }
+});
+
+$("quit").addEventListener("click", () => invoke("quit_app"));
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") invoke("hide_popover");
+});
+
+refresh();
+setInterval(refresh, 1000);

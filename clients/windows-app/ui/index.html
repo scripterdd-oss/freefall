@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Freefall</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; }
+  body {
+    font: 13px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    background: #17181b; color: #eceef2;
+    border: 1px solid #2c2e33; padding: 16px;
+    display: flex; flex-direction: column; gap: 14px;
+    user-select: none; -webkit-user-select: none; overflow: hidden;
+  }
+  header { display: flex; align-items: center; gap: 10px; }
+  header img { width: 28px; height: 28px; }
+  header h1 { font-size: 16px; font-weight: 600; flex: 1; }
+  header .ver { color: #8b8f98; font-size: 12px; }
+  .card { background: #202227; border: 1px solid #2c2e33; border-radius: 10px; padding: 12px; }
+  .status { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #6b6f78; flex: none; }
+  .running .dot { background: #3ccf7a; box-shadow: 0 0 0 3px #3ccf7a33; }
+  .starting .dot { background: #ffb547; animation: pulse 1s infinite alternate; }
+  @keyframes pulse { to { opacity: .35; } }
+  .sub { color: #8b8f98; font-size: 12px; margin-top: 4px; word-break: break-all; }
+  .note { color: #ffb08a; }
+  button.main {
+    width: 100%; margin-top: 12px; padding: 9px; border: 0; border-radius: 8px;
+    font: inherit; font-weight: 600; color: #fff; cursor: pointer;
+    background: linear-gradient(135deg, #ff8a55, #e8532b);
+  }
+  button.main.stop { background: #33363d; }
+  button.main:disabled { opacity: .5; cursor: default; }
+  label.row { display: flex; align-items: center; justify-content: space-between; cursor: pointer; }
+  .switch { position: relative; width: 34px; height: 20px; flex: none; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch span { position: absolute; inset: 0; border-radius: 10px; background: #3a3d44; transition: background .15s; }
+  .switch span::after {
+    content: ""; position: absolute; left: 3px; top: 3px; width: 14px; height: 14px;
+    border-radius: 50%; background: #fff; transition: transform .15s;
+  }
+  .switch input:checked + span { background: #ff6a35; }
+  .switch input:checked + span::after { transform: translateX(14px); }
+  footer { margin-top: auto; display: flex; justify-content: flex-end; }
+  footer button { background: none; border: 0; color: #8b8f98; font: inherit; cursor: pointer; padding: 2px 4px; }
+  footer button:hover { color: #eceef2; }
+</style>
+</head>
+<body>
+  <header>
+    <img src="logo.png" alt="">
+    <h1>Freefall</h1>
+    <span class="ver" id="ver"></span>
+  </header>
+  <div class="card" id="brain">
+    <div class="status"><span class="dot"></span><span id="phase">Brain stopped</span></div>
+    <div class="sub" id="detail">Starts on this computer.</div>
+    <button class="main" id="toggle">Start brain</button>
+  </div>
+  <div class="card">
+    <label class="row">Start at sign-in
+      <span class="switch"><input type="checkbox" id="autostart"><span></span></span>
+    </label>
+  </div>
+  <footer><button id="quit">Quit Freefall</button></footer>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,28 @@
+# Freefall for Windows: the tray app (Tauri 2) around the Windows client.
+# Its own workspace, so the clients' Cargo.lock and their `--locked` builds
+# do not take in Tauri's dependencies. Build: cargo build --manifest-path
+# clients/windows-app/Cargo.toml (see README.md).
+[workspace]
+
+[package]
+name = "freefall-windows-app"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "freefall-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+freefall-windows = { path = "../windows" }
+freefall-client-core = { path = "../core" }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
