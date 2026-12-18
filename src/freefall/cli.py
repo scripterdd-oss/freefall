@@ -1791,16 +1791,58 @@ def exit_with_app(stdin=None) -> None:
     import threading
 
     stream = stdin or sys.stdin.buffer
+    wait = _pipe_wait(stream) if sys.platform == "win32" else None
 
     def watch():
-        try:
-            while stream.read(4096):
+        if wait is not None:
+            wait()
+        else:
+            try:
+                while stream.read(4096):
+                    pass
+            except (OSError, ValueError):
                 pass
-        except (OSError, ValueError):
-            pass
         os.kill(os.getpid(), signal.SIGTERM)
 
     threading.Thread(target=watch, name="exit-with-app", daemon=True).start()
+
+
+def _pipe_wait(stream):
+    """Windows: a function that returns once the app closes its end of the
+    stdin pipe, or None when stdin is not a pipe. It never leaves a read
+    pending: while one is, a DLL that loads in another thread (numpy, for
+    local speech) blocks on the handle under the loader lock, and the whole
+    brain freezes."""
+    import ctypes
+    import time
+    from ctypes import wintypes
+
+    try:
+        import msvcrt
+
+        fd = stream.fileno()
+        handle = msvcrt.get_osfhandle(fd)
+    except (OSError, ValueError, AttributeError):
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetFileType.argtypes = [wintypes.HANDLE]
+    kernel32.GetFileType.restype = wintypes.DWORD
+    if kernel32.GetFileType(handle) != 3:  # FILE_TYPE_PIPE
+        return None
+    peek = kernel32.PeekNamedPipe
+    peek.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD] + [wintypes.LPDWORD] * 3
+    peek.restype = wintypes.BOOL
+
+    def wait():
+        ready = wintypes.DWORD()
+        # Fails once the app's end is closed (ERROR_BROKEN_PIPE).
+        while peek(handle, None, 0, None, ctypes.byref(ready), None):
+            if ready.value:
+                os.read(fd, ready.value)  # what the app wrote is not an exit; drop it
+            else:
+                time.sleep(0.25)
+
+    return wait
 
 
 def cmd_serve(args):

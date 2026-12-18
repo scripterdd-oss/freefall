@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from contextlib import asynccontextmanager
 from io import BytesIO
 
@@ -229,6 +230,29 @@ def test_brain_exits_when_the_app_closes_its_stdin(monkeypatch):
     assert not fired.wait(0.2)  # the app is still there
     os.close(w)  # the app went away
     assert fired.wait(2)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows pipe handles")
+def test_a_dll_loads_while_the_brain_watches_its_stdin_on_windows():
+    # A blocking read on the stdin pipe made numpy's DLLs (local speech) wait
+    # on the handle under the loader lock: the brain froze for good.
+    import subprocess
+
+    pytest.importorskip("numpy")
+    code = (
+        "import threading; from freefall.cli import exit_with_app; exit_with_app(); "
+        "t = threading.Thread(target=__import__, args=('numpy',), daemon=True); t.start(); t.join(20); "
+        "print('hung' if t.is_alive() else 'loaded', flush=True)"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=0x08000000
+    )
+    try:
+        assert child.stdout.readline().strip() == b"loaded"
+        child.stdin.close()  # the app went away
+        assert child.wait(5) is not None
+    finally:
+        child.kill()
 
 
 def test_serve_parser_accepts_provider_flags():
