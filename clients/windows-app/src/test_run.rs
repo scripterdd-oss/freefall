@@ -1,26 +1,39 @@
-//! One dry run on the real screen, run in this app with the Windows
-//! client's own backends: the setup's typed test, and a request said with
-//! the talk keys. The brain plans and nothing acts. Consent is the core
-//! gate's own question and consent file, the same as the terminal client:
-//! the app only shows the question and passes on the answer. Esc twice
-//! stops the run, as everywhere.
+//! One run on the real screen, in this app with the Windows client's own
+//! backends: the setup's typed test, a typed request, and a request said
+//! with the talk keys. A dry run plans and nothing acts. Drive, only after
+//! the user allowed it in Settings, uses the real mouse and keyboard, and
+//! every send, delete, pay or password step waits for the user's Allow.
+//! Consent is the core gate's own question and consent file, the same as
+//! the terminal client: the app only shows the question and passes on the
+//! answer. Esc twice stops the run, and touching the mouse or keyboard
+//! while it drives pauses it, as everywhere.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use freefall_client_core::consent::{self, Gate};
 use freefall_client_core::protocol::Mode;
-use freefall_client_core::runner::{self, FAKE_TARGET, RunHooks, Speech};
+use freefall_client_core::runner::{self, Drive, FAKE_TARGET, RunHooks, Speech};
+use freefall_client_core::session::ConfirmAsk;
 use freefall_windows::win;
+
+/// How long a drive request may run, from when it is sent.
+const DRIVE_SECONDS: &str = "180";
 
 pub enum Event {
     /// A line of the run's output.
     Line(String),
     /// The consent question, word for word; the answer comes on the receiver.
     Ask(String),
+    /// Drive mode wants to send, delete, pay or type a password: the step,
+    /// as the brain describes it, and how long the user has. The answer
+    /// comes on the receiver; none in time is a no.
+    Confirm(String, Duration),
     /// The question got its answer (or none in time). Sent before the
-    /// first screen is taken, so a window shown for the question can go.
+    /// next screen is taken or the next step runs, so a window shown for
+    /// the question can go.
     Answered,
 }
 
@@ -33,34 +46,52 @@ pub enum Request {
 
 pub type Emit = Arc<dyn Fn(Event) + Send + Sync>;
 
-/// A dry run of `request` against the brain at `url`. `answers`: the user's
-/// answer to the consent question (true: accept). A closed channel, or no
-/// answer within `wait`, is a no, so no screen is sent.
-pub fn dry_run(
+/// A run of `request` against the brain at `url`: a dry run, or drive when
+/// `drive` is true (the caller checked the user allowed it). `answers`: the
+/// user's answers, to the consent question (true: accept) and in drive mode
+/// to each confirmation (true: allow). A closed channel, or no answer within
+/// `wait` (the consent question) or the brain's countdown (a confirmation),
+/// is a no: no screen is sent, the step does not run.
+pub fn run(
     url: &str,
     owner_token: Option<String>,
     request: &Request,
+    drive: bool,
     answers: Receiver<bool>,
     wait: Option<Duration>,
     emit: Emit,
 ) -> Result<(), String> {
     let mut args = vec!["--brain", url, "--mode", "dry-run"];
-    match request {
-        Request::Text(text) => args.extend(["--text", text]),
+    if let Request::Text(text) = request {
+        args.extend(["--text", text]);
+    }
+    if drive {
+        args.extend(["--seconds", DRIVE_SECONDS]);
+    } else if let Request::Speech(_) = request {
         // The task's time starts when the recording is sent and includes
         // turning it into text, slower the first time a local model loads.
-        Request::Speech(_) => args.extend(["--seconds", "60"]),
+        args.extend(["--seconds", "60"]);
     }
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let a = runner::parse_args(&args)?;
+    // The terminal's parser refuses drive: the app asks for drive itself,
+    // through the core's drive entry, which only it calls.
+    let mut a = runner::parse_args(&args)?;
     if a.mode != Mode::DryRun {
-        return Err("the setup's test is a dry run only".into());
+        return Err("a run starts from dry-run".into());
+    }
+    if drive {
+        a.mode = Mode::Drive;
     }
     win::init()?;
     let backends = win::backends(None, false)?;
     let monitor = win::monitor::Monitor::start()?;
+    let answers = Rc::new(answers);
     let ask_emit = emit.clone();
+    let consent_answers = answers.clone();
     let ask: consent::Ask = Box::new(move |question: &str| {
+        let answers = &consent_answers;
+        // A click left over from an earlier question never answers this one.
+        while answers.try_recv().is_ok() {}
         ask_emit(Event::Ask(question.to_string()));
         // The gate reads an empty answer as yes and "n" as no.
         let answer = match wait {
@@ -80,12 +111,26 @@ pub fn dry_run(
         consent: Some(Gate::new(consent::default_path(), false, ask).sharing(sharing(&a))),
         owner_token,
     };
+    let confirm_emit = emit.clone();
     let output = move |line| emit(Event::Line(line));
+    let name = freefall_windows::CLIENT_NAME;
+    if drive {
+        let confirm: ConfirmAsk = Box::new(move |summary: &str, wait: Duration| {
+            while answers.try_recv().is_ok() {}
+            confirm_emit(Event::Confirm(summary.to_string(), wait));
+            let allowed = answers.recv_timeout(wait).unwrap_or(false);
+            confirm_emit(Event::Answered);
+            allowed
+        });
+        let speech = match request {
+            Request::Speech(s) => Some(s),
+            Request::Text(_) => None,
+        };
+        return runner::run_drive_with_output(name, &a, backends, hooks, speech, Drive { confirm }, output);
+    }
     match request {
-        Request::Text(_) => runner::run_with_output(freefall_windows::CLIENT_NAME, &a, backends, hooks, output),
-        Request::Speech(speech) => {
-            runner::run_speech_with_output(freefall_windows::CLIENT_NAME, &a, backends, hooks, speech, output)
-        }
+        Request::Text(_) => runner::run_with_output(name, &a, backends, hooks, output),
+        Request::Speech(speech) => runner::run_speech_with_output(name, &a, backends, hooks, speech, output),
     }
 }
 

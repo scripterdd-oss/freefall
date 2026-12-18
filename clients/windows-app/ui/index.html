@@ -54,7 +54,24 @@
   .ask .q { white-space: pre-wrap; overflow-y: auto; flex: 1; min-height: 0; color: #d6d8dd; font-size: 12.5px; user-select: text; }
   .ask .buttons { display: flex; gap: 8px; }
   .ask .buttons button { flex: 1; margin-top: 0; }
-  body.asking #brain, body.asking #talk, body.asking #sign-in { display: none; }
+  .seg { display: flex; background: #17181b; border: 1px solid #2c2e33; border-radius: 8px; padding: 3px; gap: 3px; }
+  .seg button {
+    flex: 1; padding: 6px; border: 0; border-radius: 6px; background: none; color: #8b8f98;
+    font: inherit; font-weight: 600; cursor: pointer;
+  }
+  .seg button[aria-pressed="true"] { background: #33363d; color: #eceef2; }
+  .seg button#drive[aria-pressed="true"] { background: linear-gradient(135deg, #ff8a55, #e8532b); color: #fff; }
+  .seg button.locked { color: #5d6068; }
+  .typed { display: flex; gap: 6px; margin-top: 10px; }
+  .typed input {
+    flex: 1; min-width: 0; padding: 7px 9px; border-radius: 7px; border: 1px solid #3a3d44;
+    background: #17181b; color: #eceef2; font: inherit; outline: none;
+  }
+  .typed input:focus { border-color: #ff6a35; }
+  .typed button { width: auto; margin-top: 0; padding: 7px 14px; }
+  .ask .left { color: #ffb08a; font-size: 12px; }
+  #modeSub, #talkSub { word-break: normal; }
+  body.asking #brain, body.asking #modeCard, body.asking #talk, body.asking #sign-in { display: none; }
   body:not(.asking) #ask { display: none; }
   footer { margin-top: auto; display: flex; justify-content: space-between; }
   footer button { background: none; border: 0; color: #8b8f98; font: inherit; cursor: pointer; padding: 2px 4px; }
@@ -73,14 +90,26 @@
     <div class="sub" id="model"></div>
     <button class="main" id="toggle">Start brain</button>
   </div>
+  <div class="card" id="modeCard">
+    <div class="seg" role="group" aria-label="Mode">
+      <button id="dry" aria-pressed="true">Dry run</button>
+      <button id="drive" aria-pressed="false">Drive</button>
+    </div>
+    <div class="sub" id="modeSub"></div>
+  </div>
   <div class="card" id="talk">
     <div class="talk-line" id="talkLine"></div>
     <div class="sub last" id="talkSub"></div>
+    <form class="typed" id="typed" autocomplete="off">
+      <input id="request" aria-label="Request" placeholder="Or type it here" maxlength="500" spellcheck="false">
+      <button class="main" id="go" type="submit">Go</button>
+    </form>
     <button class="main stop" id="debugTalk" style="display:none">Talk with the test recording</button>
   </div>
   <div class="card ask" id="ask">
-    <h2>Share your screen and voice?</h2>
+    <h2 id="askTitle">Share your screen and voice?</h2>
     <div class="q" id="question"></div>
+    <div class="left" id="askLeft"></div>
     <div class="buttons">
       <button class="main stop" id="deny">Don't share</button>
       <button class="main" id="accept">Accept</button>

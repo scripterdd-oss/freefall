@@ -11,8 +11,11 @@
 //! its own environment, as from the Mac app.
 //!
 //! Hold to talk (talk.rs): hold the talk keys, say what you want, let go.
-//! The brain turns the recording into text (`--stt`) and plans; it stays a
-//! dry run until drive mode. Drive mode and the overlay come in later steps.
+//! The brain turns the recording into text (`--stt`) and plans. The popover
+//! also takes a typed request. Both are dry runs until the user allows Drive
+//! in Settings > Drive and picks Drive in the popover; a drive run asks in
+//! the popover before each send, delete, pay or password step. The setup's
+//! test is always a dry run. The overlay comes in a later step.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -115,8 +118,16 @@ struct Status {
     /// "OpenRouter, anthropic/claude-haiku-5.5"
     model: String,
     talk: TalkView,
-    /// The consent question of a talk run, for the popover to show.
+    /// The question a run waits on, for the popover to show.
     ask: Option<String>,
+    /// "consent" or "confirm"
+    ask_kind: Option<&'static str>,
+    /// Seconds left before no answer is Deny (confirm only).
+    ask_left: Option<u64>,
+    /// "drive" or "dry-run": what the next request does.
+    mode: &'static str,
+    /// Why Drive cannot be picked now.
+    drive_blocked: Option<&'static str>,
     busy: bool,
     /// A development build with FREEFALL_TALK_WAV: the popover offers a
     /// button that talks with that file.
@@ -232,6 +243,7 @@ fn status(app: &AppHandle) -> Status {
     let (phase, url, note) = (b.phase, b.url.clone(), b.note.clone());
     drop(b);
     let s = lock(&state.settings).clone();
+    let asking = lock(&state.talk.asking).clone();
     Status {
         phase,
         url,
@@ -245,7 +257,14 @@ fn status(app: &AppHandle) -> Status {
             problem: lock(&state.talk.problem).clone(),
             last: lock(&state.talk.last).clone(),
         },
-        ask: lock(&state.talk.asking).clone(),
+        ask: asking.as_ref().map(|a| a.text.clone()),
+        ask_kind: asking.as_ref().map(|a| a.kind),
+        ask_left: asking
+            .as_ref()
+            .and_then(|a| a.until)
+            .map(|t| t.saturating_duration_since(Instant::now()).as_secs()),
+        mode: if s.drive() { "drive" } else { "dry-run" },
+        drive_blocked: s.drive_blocked(),
         busy: state.busy.load(Ordering::SeqCst),
         debug_talk: talk::debug::enabled(),
     }
@@ -458,7 +477,7 @@ fn hide_popover(app: AppHandle) {
     }
 }
 
-/// A talk run's consent question left unanswered in the popover: no.
+/// A question left unanswered in the popover (consent or a drive step): no.
 fn decline_ask(app: &AppHandle) {
     let state = app.state::<App>();
     if lock(&state.talk.asking).is_some()
@@ -487,6 +506,7 @@ struct SetupState {
     provider: String,
     model: String,
     onboarded: bool,
+    allow_drive: bool,
 }
 
 #[tauri::command]
@@ -503,7 +523,56 @@ fn get_setup(app: AppHandle) -> SetupState {
         provider: s.provider,
         model: s.model,
         onboarded: s.onboarded,
+        allow_drive: s.allow_drive,
     }
+}
+
+/// Settings > Drive: let Freefall use the mouse and keyboard. The page
+/// explains it before it sends `true`. Turning it off also puts the popover
+/// back on Dry run.
+#[tauri::command]
+fn set_drive(app: AppHandle, allow: bool) -> Result<(), String> {
+    let state = app.state::<App>();
+    let mut next = lock(&state.settings).clone();
+    next.allow_drive = allow;
+    if !allow {
+        next.mode = "dry-run".into();
+    }
+    settings::save(&next)?;
+    *lock(&state.settings) = next;
+    Ok(())
+}
+
+/// The popover's Dry run / Drive pick. Drive only once it is allowed and the
+/// model can drive.
+#[tauri::command]
+fn set_mode(app: AppHandle, mode: String) -> Result<(), String> {
+    let state = app.state::<App>();
+    let mut next = lock(&state.settings).clone();
+    match mode.as_str() {
+        "dry-run" => {}
+        "drive" => {
+            if let Some(why) = next.drive_blocked() {
+                return Err(why.into());
+            }
+        }
+        _ => return Err("Pick Dry run or Drive.".into()),
+    }
+    next.mode = mode;
+    settings::save(&next)?;
+    *lock(&state.settings) = next;
+    Ok(())
+}
+
+/// A request typed in the popover. It runs on the window in front once the
+/// popover is gone, as a dry run or in Drive, as the popover picked.
+#[tauri::command]
+fn ask_text(app: AppHandle, text: String) -> Result<(), String> {
+    let text = text.trim().to_string();
+    if text.is_empty() || text.len() > 500 || text.contains(['\r', '\n']) {
+        return Err("Type what you want, in one short line.".into());
+    }
+    talk::typed(&app, text)
 }
 
 /// Save the model and, when given, its key. A running brain restarts when
@@ -628,9 +697,10 @@ fn run_test(app: AppHandle, text: String) -> Result<(), String> {
             let emit: test_run::Emit = Arc::new(move |e| match e {
                 test_run::Event::Line(l) => lines("line", l),
                 test_run::Event::Ask(q) => lines("ask", q),
-                test_run::Event::Answered => {}
+                // A dry run never asks before a step.
+                test_run::Event::Confirm(..) | test_run::Event::Answered => {}
             });
-            test_run::dry_run(&url, token, &test_run::Request::Text(text), rx, None, emit)
+            test_run::run(&url, token, &test_run::Request::Text(text), false, rx, None, emit)
         })();
         let state = app.state::<App>();
         *lock(&state.answer) = None;
@@ -916,7 +986,10 @@ fn main() {
             talk_pause,
             install_speech,
             debug_talk,
-            finish_setup
+            finish_setup,
+            set_drive,
+            set_mode,
+            ask_text
         ])
         .setup(move |app| {
             let handle = app.handle();
@@ -995,7 +1068,7 @@ fn main() {
             // The popover hides when it loses focus, and closing it only
             // hides it. A consent question in it stays until answered.
             WindowEvent::Focused(false) if window.label() == POPOVER => {
-                if lock(&window.state::<App>().talk.asking).is_none() {
+                if lock(&window.state::<App>().talk.asking).is_none() && !talk::debug::keep_popover() {
                     let _ = window.hide();
                     *lock(&window.state::<App>().hidden_at) = Some(Instant::now());
                 }

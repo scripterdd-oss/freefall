@@ -1,5 +1,7 @@
-// The popover: shows the brain's state and model, starts or stops it, and
-// the talk keys. A talk request's consent question shows here too.
+// The popover: shows the brain's state and model, starts or stops it, the
+// Dry run / Drive pick, the talk keys and a box for typed requests. A run's
+// questions show here too: the consent question, and in Drive the ask card
+// before each send, delete, pay or password step.
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
@@ -10,6 +12,11 @@ const PHASE = {
   running: "Brain running",
 };
 let phase = "stopped";
+// Answers to the last click, shown until the popover hides.
+let modeNote = "";
+let talkNote = "";
+const DRY = "Dry run: Freefall plans and does nothing on your screen.";
+const DRIVE = "Drive: Freefall clicks and types for you. It asks before it sends, deletes, pays or types a password. Esc twice stops it.";
 
 function render(s) {
   phase = s.phase;
@@ -27,7 +34,19 @@ function render(s) {
   toggle.disabled = s.phase === "starting";
   $("autostart").checked = s.autostart;
   $("model").textContent = "Model: " + s.model;
+  renderMode(s);
   renderTalk(s);
+}
+
+function renderMode(s) {
+  const drive = s.mode === "drive";
+  $("dry").setAttribute("aria-pressed", String(!drive));
+  $("drive").setAttribute("aria-pressed", String(drive));
+  $("drive").classList.toggle("locked", Boolean(s.drive_blocked));
+  $("drive").title = s.drive_blocked || "";
+  const sub = $("modeSub");
+  sub.textContent = modeNote || (drive ? DRIVE : DRY);
+  sub.classList.toggle("note", Boolean(modeNote));
 }
 
 function renderTalk(s) {
@@ -51,14 +70,55 @@ function renderTalk(s) {
       line.append(kbd);
     }
     line.append("and talk");
-    sub.textContent = t.last || "A dry run for now: Freefall plans and does nothing on your screen.";
+    sub.textContent = t.last || "Say what you want, then let go.";
+  }
+  if (talkNote) {
+    sub.textContent = talkNote;
+    sub.classList.add("note");
   }
   $("debugTalk").style.display = s.debug_talk ? "" : "none";
   $("debugTalk").disabled = s.busy;
+  $("go").disabled = s.busy;
+  renderAsk(s);
+}
+
+function renderAsk(s) {
   const asking = Boolean(s.ask);
   if (asking && $("question").textContent !== s.ask) $("question").textContent = s.ask;
+  const confirm = s.ask_kind === "confirm";
+  $("askTitle").textContent = confirm ? "Allow this step?" : "Share your screen and voice?";
+  $("deny").textContent = confirm ? "Deny" : "Don't share";
+  $("accept").textContent = confirm ? "Allow" : "Accept";
+  $("askLeft").textContent =
+    confirm && s.ask_left != null ? `No answer in ${s.ask_left} s means Deny. Esc twice stops everything.` : "";
   document.body.classList.toggle("asking", asking);
 }
+
+async function pick(mode) {
+  try {
+    await invoke("set_mode", { mode });
+    modeNote = "";
+  } catch (e) {
+    modeNote = String(e);
+  }
+  refresh();
+}
+$("dry").addEventListener("click", () => pick("dry-run"));
+$("drive").addEventListener("click", () => pick("drive"));
+
+$("typed").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const text = $("request").value.trim();
+  if (!text) return;
+  try {
+    talkNote = "";
+    await invoke("ask_text", { text });
+    $("request").value = "";
+  } catch (err) {
+    talkNote = String(err);
+    refresh();
+  }
+});
 
 async function refresh() {
   try {
@@ -93,7 +153,11 @@ async function answer(accept) {
 $("accept").addEventListener("click", () => answer(true));
 $("deny").addEventListener("click", () => answer(false));
 listen("talk", refresh);
-window.addEventListener("focus", refresh);
+window.addEventListener("focus", () => {
+  modeNote = "";
+  talkNote = "";
+  refresh();
+});
 $("quit").addEventListener("click", () => invoke("quit_app"));
 
 document.addEventListener("keydown", (e) => {

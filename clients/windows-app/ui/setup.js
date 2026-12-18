@@ -1,10 +1,10 @@
-// The setup window: model, key, voice, what leaves the PC, and a dry run.
+// The setup window: model, key, voice, what leaves the PC, Drive, and a dry run.
 // A key goes to the app once, on Next, and never comes back to this page.
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const $ = (id) => document.getElementById(id);
-let state = null; // get_setup: providers, provider, model, onboarded
+let state = null; // get_setup: providers, provider, model, onboarded, allow_drive
 let page = 0;
 let reached = 0;
 let replacing = false;
@@ -284,7 +284,7 @@ function needsKey() {
 function show(n) {
   page = n;
   reached = Math.max(reached, n);
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 6; i++) {
     $("p" + i).classList.toggle("on", i === n);
     const tab = document.querySelector(`nav button[data-page="${i}"]`);
     tab.classList.toggle("on", i === n);
@@ -292,7 +292,7 @@ function show(n) {
     tab.disabled = i > reached || (i === 1 && !needsKey());
   }
   $("back").style.visibility = n === 0 ? "hidden" : "";
-  $("next").textContent = n === 4 ? (state.onboarded ? "Done" : "Finish") : "Next";
+  $("next").textContent = n === 5 ? (state.onboarded ? "Done" : "Finish") : "Next";
   showError("");
   if (n === 1) {
     replacing = false;
@@ -304,7 +304,31 @@ function show(n) {
     renderVoice();
   }
   if (n === 3) renderPrivacy();
-  if (n === 4) $("prompt").focus();
+  if (n === 4) renderDrive();
+  if (n === 5) $("prompt").focus();
+}
+
+// Settings > Drive. Turning it on shows what Drive does and waits for
+// "Turn on"; turning it off is at once.
+function renderDrive() {
+  $("allowDrive").checked = state.allow_drive;
+  $("driveAsk").classList.remove("on");
+  $("driveState").textContent = state.allow_drive
+    ? "On. Pick Drive in the popover to use it."
+    : "Off. Every request is a dry run.";
+  $("driveNote").textContent =
+    current().vendor === "fake" ? "The Demo model only plans. Pick a real model on page 1 to drive." : "";
+}
+
+async function setDrive(allow) {
+  showError("");
+  try {
+    await invoke("set_drive", { allow });
+    state.allow_drive = allow;
+  } catch (e) {
+    showError(e);
+  }
+  renderDrive();
 }
 
 // Save the model (and the key, when one was pasted) before leaving pages 1-2.
@@ -334,6 +358,8 @@ async function next() {
       show(3);
     } else if (page === 3) {
       show(4);
+    } else if (page === 4) {
+      show(5);
     } else {
       if (testing) return showError("Wait for the test to end, or press Esc twice to stop it.");
       await invoke("finish_setup");
@@ -471,6 +497,18 @@ listen("speech", ({ payload }) => {
     if (kind === "error") showError(text);
   }
 });
+$("allowDrive").addEventListener("change", (e) => {
+  if (e.target.checked) {
+    // Not yet: the card says what Drive does and waits for Turn on.
+    e.target.checked = false;
+    $("driveAsk").classList.add("on");
+    $("driveYes").focus();
+  } else {
+    setDrive(false);
+  }
+});
+$("driveYes").addEventListener("click", () => setDrive(true));
+$("driveNo").addEventListener("click", renderDrive);
 $("accept").addEventListener("click", () => answer(true));
 $("deny").addEventListener("click", () => answer(false));
 document.querySelectorAll("nav button").forEach((b) =>
@@ -496,7 +534,7 @@ document.querySelectorAll("nav button").forEach((b) =>
   $("providers").dataset.pick = state.provider;
   renderProviders();
   pickProvider(state.provider, state.model);
-  reached = state.onboarded ? 4 : 0;
+  reached = state.onboarded ? 5 : 0;
   show(0);
   loadVoice();
 })();

@@ -1,8 +1,11 @@
 //! Hold to talk. The talk keys (Ctrl+Space unless Settings > Voice says
 //! otherwise) record the microphone while they are held. Letting go sends
 //! the recording to the brain as one request, after the usual consent
-//! question, and the brain turns it into text and plans. Until drive mode
-//! (step 5) every request is a dry run: nothing is clicked or typed.
+//! question, and the brain turns it into text and plans. A request typed in
+//! the popover runs the same way. It is a dry run (nothing is clicked or
+//! typed) unless the user allowed Drive in Settings and picked Drive in the
+//! popover; then each send, delete, pay or password step waits for the
+//! user's Allow on the popover's ask card.
 //!
 //! A small pill at the bottom of the screen says what happens. It never
 //! takes the focus or the mouse, and it is left out of every screen capture,
@@ -39,10 +42,20 @@ pub struct TalkState {
     /// The window in front when the keys went down: it gets the focus back
     /// after a consent question.
     front: std::sync::atomic::AtomicIsize,
-    /// The consent question the popover shows during a talk run.
-    pub asking: std::sync::Mutex<Option<String>>,
+    /// The question the popover shows during a run.
+    pub asking: std::sync::Mutex<Option<Asking>>,
     /// The last request, for the popover.
     pub last: std::sync::Mutex<Option<String>>,
+}
+
+/// A question a run waits on, shown in the popover.
+#[derive(Clone)]
+pub struct Asking {
+    /// "consent" (share the screen?) or "confirm" (allow this drive step?).
+    pub kind: &'static str,
+    pub text: String,
+    /// When no answer becomes a no (confirm only).
+    pub until: Option<Instant>,
 }
 
 #[derive(Clone, Serialize)]
@@ -189,13 +202,44 @@ pub fn up(app: &AppHandle) {
         pointer: imp::cursor(),
     };
     let app = app.clone();
-    std::thread::spawn(move || run(&app, speech));
+    std::thread::spawn(move || run(&app, Request::Speech(speech)));
 }
 
-/// One talk request: the brain (started if needed), then a dry run of the
-/// recording. Runs with `busy` set; clears it.
-fn run(app: &AppHandle, speech: Speech) {
+/// A request typed in the popover: runs like a talk request, on the window
+/// in front once the popover is gone.
+pub fn typed(app: &AppHandle, text: String) -> Result<(), String> {
     let state = app.state::<App>();
+    if state.busy.swap(true, Ordering::SeqCst) {
+        return Err("Busy with the last request. Esc twice stops it.".into());
+    }
+    if let Some(window) = app.get_webview_window(POPOVER) {
+        let _ = window.hide();
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // Let the popover go, so the user's window is in front again.
+        std::thread::sleep(Duration::from_millis(300));
+        app.state::<App>().talk.front.store(imp::foreground(), Ordering::SeqCst);
+        *lock(&app.state::<App>().talk.last) = Some(format!("You asked: {text}"));
+        run(&app, Request::Text(text));
+    });
+    Ok(())
+}
+
+/// What the pill says while a run works.
+fn working(drive: bool) -> &'static str {
+    if drive {
+        "Working. Esc twice stops."
+    } else {
+        "Thinking..."
+    }
+}
+
+/// One request: the brain (started if needed), then a dry run, or drive
+/// when the user allowed it and picked it. Runs with `busy` set; clears it.
+fn run(app: &AppHandle, request: Request) {
+    let state = app.state::<App>();
+    let drive = lock(&state.settings).drive();
     let starting = lock(&state.brain).phase != Phase::Running;
     pill(
         app,
@@ -203,35 +247,43 @@ fn run(app: &AppHandle, speech: Speech) {
         if starting {
             "Starting the brain..."
         } else {
-            "Thinking..."
+            working(drive)
         },
         None,
     );
-    *lock(&state.talk.last) = None;
+    if matches!(request, Request::Speech(_)) {
+        *lock(&state.talk.last) = None;
+    }
     let planned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let escaped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let result = (|| {
         start_blocking(app)?;
         let (url, token) = {
             let b = lock(&state.brain);
             (b.url.clone().ok_or("The brain stopped.")?, b.owner_token.clone())
         };
-        pill(app, "think", "Thinking...", None);
+        pill(app, "think", working(drive), None);
         let (tx, rx) = mpsc::channel();
         *lock(&state.answer) = Some(tx);
         let out = app.clone();
         let count = planned.clone();
+        let esc = escaped.clone();
         let emit: test_run::Emit = Arc::new(move |e| match e {
-            Event::Line(line) => on_line(&out, &line, &count),
+            Event::Line(line) => on_line(&out, &line, &count, &esc),
             Event::Ask(q) => ask(&out, q),
-            Event::Answered => answered(&out),
+            Event::Confirm(summary, wait) => confirm(&out, summary, wait),
+            Event::Answered => answered(&out, drive),
         });
-        test_run::dry_run(&url, token, &Request::Speech(speech), rx, Some(ASK_WAIT), emit)
+        test_run::run(&url, token, &request, drive, rx, Some(ASK_WAIT), emit)
     })();
     *lock(&state.answer) = None;
     lock(&state.talk.asking).take();
+    let _ = app.emit_to(POPOVER, "talk", ());
     state.busy.store(false, Ordering::SeqCst);
     let steps = planned.load(Ordering::SeqCst);
     let (kind, text, secs) = match result {
+        Ok(()) if escaped.load(Ordering::SeqCst) => ("hint", "Stopped: you pressed Esc twice.".to_string(), 6),
+        Ok(()) if drive => ("done", "Done.".to_string(), 6),
         Ok(()) => (
             "done",
             match steps {
@@ -240,6 +292,11 @@ fn run(app: &AppHandle, speech: Speech) {
                 n => format!("Planned {n} steps. Dry run: nothing was clicked or typed."),
             },
             6,
+        ),
+        Err(e) if e == "task stopped" => (
+            "hint",
+            "Stopped. Freefall let go of the mouse and keyboard.".to_string(),
+            8,
         ),
         Err(e) => ("error", e, 8),
     };
@@ -252,10 +309,17 @@ fn run(app: &AppHandle, speech: Speech) {
     pill(app, kind, text, Some(secs));
 }
 
-fn on_line(app: &AppHandle, line: &str, planned: &std::sync::atomic::AtomicUsize) {
+fn on_line(
+    app: &AppHandle,
+    line: &str,
+    planned: &std::sync::atomic::AtomicUsize,
+    escaped: &std::sync::atomic::AtomicBool,
+) {
     #[cfg(debug_assertions)]
     eprintln!("talk: {line}");
-    if let Some(heard) = line.strip_prefix("heard: ") {
+    if line.starts_with("stopped: Esc pressed twice") {
+        escaped.store(true, Ordering::SeqCst);
+    } else if let Some(heard) = line.strip_prefix("heard: ") {
         *lock(&app.state::<App>().talk.last) = Some(format!("You said: {heard}"));
         pill(app, "think", format!("Heard: {heard}"), None);
     } else if let Some(said) = line.strip_prefix("say: ") {
@@ -273,7 +337,11 @@ fn ask(app: &AppHandle, question: String) {
         .trim_end_matches("Press Enter to accept, or type n and Enter to stop:")
         .trim_end()
         .to_string();
-    *lock(&app.state::<App>().talk.asking) = Some(q);
+    *lock(&app.state::<App>().talk.asking) = Some(Asking {
+        kind: "consent",
+        text: q,
+        until: None,
+    });
     pill(app, "think", "Answer the question in Freefall", None);
     let _ = app.emit_to(POPOVER, "talk", ());
     if let Some(window) = app.get_webview_window(POPOVER) {
@@ -281,9 +349,28 @@ fn ask(app: &AppHandle, question: String) {
     }
 }
 
+/// Drive wants to send, delete, pay or type a password: the ask card in the
+/// popover, with the step and a countdown. Nothing runs until the user
+/// answers; no answer is Deny. The window in front gets the focus back.
+fn confirm(app: &AppHandle, summary: String, wait: Duration) {
+    let state = app.state::<App>();
+    state.talk.front.store(imp::foreground(), Ordering::SeqCst);
+    *lock(&state.talk.asking) = Some(Asking {
+        kind: "confirm",
+        text: summary,
+        until: Some(Instant::now() + wait),
+    });
+    pill(app, "think", "Allow or deny the step in Freefall", None);
+    let _ = app.emit_to(POPOVER, "talk", ());
+    if let Some(window) = app.get_webview_window(POPOVER) {
+        show_popover(&window, None);
+    }
+}
+
 /// The question is answered: put the popover away and give the focus back
-/// before the first screen is taken, so the screen is the user's own.
-fn answered(app: &AppHandle) {
+/// before the next screen is taken or step runs, so the screen is the
+/// user's own and the step lands where it should.
+fn answered(app: &AppHandle, drive: bool) {
     let state = app.state::<App>();
     if lock(&state.talk.asking).take().is_none() {
         return;
@@ -294,7 +381,7 @@ fn answered(app: &AppHandle) {
     imp::restore_foreground(state.talk.front.load(Ordering::SeqCst));
     // Let the popover leave the screen before the capture.
     std::thread::sleep(Duration::from_millis(250));
-    pill(app, "think", "Thinking...", None);
+    pill(app, "think", working(drive), None);
 }
 
 /// Show the pill with `text`; hide it after `secs` (None: until the next
@@ -469,6 +556,12 @@ pub mod debug {
     /// screenshots, to take pictures of it.
     pub fn pill_in_captures() -> bool {
         cfg!(debug_assertions) && std::env::var_os("FREEFALL_PILL_IN_CAPTURES").is_some()
+    }
+
+    /// FREEFALL_KEEP_POPOVER=1 (development builds): the popover stays when
+    /// it loses the focus, so UI Automation tests can read it.
+    pub fn keep_popover() -> bool {
+        cfg!(debug_assertions) && std::env::var_os("FREEFALL_KEEP_POPOVER").is_some()
     }
 
     #[cfg(debug_assertions)]

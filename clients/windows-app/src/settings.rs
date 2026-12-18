@@ -1,4 +1,5 @@
-//! The app's settings: which model plans. Kept in
+//! The app's settings: which model plans, the voice, and whether Freefall
+//! may drive (off until the user turns it on). Kept in
 //! `%APPDATA%\Freefall\settings.json`. API keys are never here: they live in
 //! Windows Credential Manager (`creds`).
 
@@ -89,6 +90,11 @@ pub struct Settings {
     pub voice: String,
     /// The hold to talk shortcut, like "Ctrl+Space".
     pub talk_keys: String,
+    /// The user turned on Settings > Drive after reading what it does.
+    pub allow_drive: bool,
+    /// The popover's pick: "dry-run" or "drive". Drive counts only while
+    /// `allow_drive` is on and the model is not the Demo.
+    pub mode: String,
 }
 
 /// Speech to text on this PC: the brain's default on-device model.
@@ -105,6 +111,8 @@ impl Default for Settings {
             onboarded: false,
             voice: "local".into(),
             talk_keys: crate::hotkey::DEFAULT_KEYS.into(),
+            allow_drive: false,
+            mode: "dry-run".into(),
         }
     }
 }
@@ -148,6 +156,22 @@ impl Settings {
     /// The key the speech to text needs besides the model's, if any.
     pub fn stt_key(&self) -> Option<&'static str> {
         (self.voice() == "openai").then_some(OPENAI_KEY)
+    }
+
+    /// Why drive is not available now, or None when it is.
+    pub fn drive_blocked(&self) -> Option<&'static str> {
+        if !self.allow_drive {
+            Some("Turn on Allow Drive in Settings > Drive first.")
+        } else if self.provider().vendor == "fake" {
+            Some("The Demo model only plans. Pick a real model in Settings to drive.")
+        } else {
+            None
+        }
+    }
+
+    /// Requests drive: the user picked Drive and it is allowed.
+    pub fn drive(&self) -> bool {
+        self.mode == "drive" && self.drive_blocked().is_none()
     }
 
     /// What a brain is started with: when it changes, the brain restarts.
@@ -216,6 +240,28 @@ mod tests {
         // An older settings file has no voice: the default.
         let old: Settings = serde_json::from_str(r#"{"provider":"Demo","model":"","onboarded":true}"#).unwrap();
         assert_eq!((old.voice(), old.talk_keys.as_str()), ("local", "Ctrl+Space"));
+    }
+
+    #[test]
+    fn drive_needs_the_switch_a_real_model_and_the_pick() {
+        // An older settings file: drive off, dry run.
+        let old: Settings = serde_json::from_str(r#"{"provider":"OpenAI","model":"","onboarded":true}"#).unwrap();
+        assert!(!old.allow_drive && !old.drive());
+        assert_eq!(old.mode, "dry-run");
+        let mut s = Settings {
+            provider: "OpenAI".into(),
+            mode: "drive".into(),
+            ..Settings::default()
+        };
+        assert!(!s.drive(), "not allowed yet");
+        s.allow_drive = true;
+        assert!(s.drive());
+        s.mode = "dry-run".into();
+        assert!(!s.drive());
+        s.mode = "drive".into();
+        s.provider = "Demo".into();
+        assert!(!s.drive(), "the Demo model never drives");
+        assert!(s.drive_blocked().unwrap().contains("Demo"));
     }
 
     #[test]
