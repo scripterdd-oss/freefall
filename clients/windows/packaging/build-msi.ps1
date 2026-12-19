@@ -1,9 +1,11 @@
 <#
 .SYNOPSIS
-  Build the Freefall MSI for Windows x64: the client and the bundled brain.
+  Build the Freefall MSI for Windows x64: the tray app, the client and the
+  bundled brain.
 
 .DESCRIPTION
-  1. cargo build --locked --release of freefall-windows.
+  1. cargo build --locked --release of freefall-windows and of the tray app
+     (clients\windows-app, its own workspace: bin\freefall-app.exe).
   2. The python.org Windows embeddable Python (pinned version and SHA-256
      below). Its python.exe, DLLs and .pyd files are signed by the Python
      Software Foundation, so Windows Smart App Control (signed or reputable
@@ -19,8 +21,8 @@
 
   It builds a file. It does not sign, upload or publish anything. It prints
   the shipped executables, DLLs and .pyd files that are not signed (the
-  client and some dependency wheels); Smart App Control judges those by
-  reputation.
+  client, the tray app and some dependency wheels); Smart App Control and
+  SmartScreen judge those by reputation.
 
 .EXAMPLE
   pwsh clients/windows/packaging/build-msi.ps1 -HostPython python
@@ -48,7 +50,7 @@ $Stage = Join-Path $Out "stage"
 if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "bin"), (Join-Path $Stage "brain") | Out-Null
 
-Write-Host "1/4 client (release)"
+Write-Host "1/4 client and tray app (release)"
 # No build-machine paths in the binary: panic locations name the checkout
 # and the cargo registry (which holds the user name); map both to neutral names.
 # The C runtime is linked in (crt-static): a clean Windows has no Visual C++
@@ -61,12 +63,22 @@ try {
   $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
   cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+  # The tray app, with the same flags. It is its own workspace (Tauri), so it
+  # builds into clients\windows-app\target. Its UI files are built into the exe.
+  # custom-protocol is Tauri's production build (what `tauri build` turns on):
+  # without it the exe is a Tauri development build that names its source folder.
+  cargo build --locked --release --manifest-path (Join-Path $Root "clients\windows-app\Cargo.toml") --bin freefall-app --features custom-protocol
+  if ($LASTEXITCODE -ne 0) { throw "cargo build of the tray app failed" }
 } finally {
   $env:RUSTFLAGS = $PreviousRustFlags
 }
 Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
 & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-windows.exe")
 if ($LASTEXITCODE -ne 0) { throw "the client needs a Visual C++ runtime DLL (see above)" }
+# bin\ beside brain\: the app finds the bundled brain one folder up from itself.
+Copy-Item -LiteralPath (Join-Path $Root "clients\windows-app\target\release\freefall-app.exe") -Destination (Join-Path $Stage "bin")
+& $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-app.exe")
+if ($LASTEXITCODE -ne 0) { throw "the tray app needs a Visual C++ runtime DLL (see above)" }
 
 Write-Host "2/4 python.org embeddable Python $PythonVersion, checked and signed"
 $PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
@@ -103,10 +115,14 @@ $PsfThumbprints = @(
 # The file's own signature is "Microsoft Windows Software Compatibility
 # Publisher". Windows ships the same runtime DLLs, and on a Windows runner
 # Get-AuthenticodeSignature reported the system catalog's "Microsoft Windows"
-# signature for vcruntime140_1.dll instead. Either one is accepted.
+# signature for vcruntime140_1.dll instead. Newer Windows builds sign their
+# catalog under "Microsoft Windows Production PCA 2026" (to Microsoft Root
+# Certificate Authority 2010), a second "Microsoft Windows" certificate. Any
+# one of them is accepted.
 $MsSigners = @{
   "2650247AC56048BC7928663C02733D25898A1D6E" = "Microsoft Windows Software Compatibility Publisher"  # embedded
   "AD714D3C4B2B794A95441375C954130E9109EF4C" = "Microsoft Windows"  # Windows system catalog
+  "667BBA1E1F478221AA65DE4F75187A751B03A453" = "Microsoft Windows"  # Windows system catalog, PCA 2026
 }
 $MsFiles = @("vcruntime140.dll", "vcruntime140_1.dll")
 $PeFilter = { $_.Extension -in @(".exe", ".dll", ".pyd") }
@@ -295,14 +311,20 @@ $Wix = Join-Path $Tools "wix.exe"
 $Msi = Join-Path $Out "Freefall-$Version-x64.msi"
 # The UI extension (license, progress and last pages), pinned to the WiX
 # version, in a cache under out\ (wix reads .wix\extensions in the current
-# folder) so no extension from this machine's global cache is used.
+# folder) so no extension from this machine's global cache is used. The Util
+# extension, pinned the same way, starts the tray app from the last page.
 $UiExt = "WixToolset.UI.wixext/$WixVersion"
+$UtilExt = "WixToolset.Util.wixext/$WixVersion"
+# The tray app's icon, for Apps and features.
+$AppIcon = Join-Path $Root "clients\windows-app\icons\icon.ico"
 Push-Location -LiteralPath $Out
 try {
   & $Wix extension add $UiExt
   if ($LASTEXITCODE -ne 0) { throw "cannot add $UiExt" }
-  & $Wix build (Join-Path $Here "Freefall.wxs") -arch x64 -ext $UiExt `
-    -d "Version=$Version" -d "StageDir=$Stage" -d "LicenseRtf=$LicenseRtf" -o $Msi
+  & $Wix extension add $UtilExt
+  if ($LASTEXITCODE -ne 0) { throw "cannot add $UtilExt" }
+  & $Wix build (Join-Path $Here "Freefall.wxs") -arch x64 -ext $UiExt -ext $UtilExt `
+    -d "Version=$Version" -d "StageDir=$Stage" -d "LicenseRtf=$LicenseRtf" -d "AppIcon=$AppIcon" -o $Msi
   if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
 } finally {
   Pop-Location

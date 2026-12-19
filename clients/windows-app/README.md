@@ -3,7 +3,61 @@
 A tray icon and a small popover around the Windows client (`../windows`).
 Built with Tauri 2 and plain HTML, so there is no web build step.
 
-What it does today:
+## Install
+
+The installer (`Freefall-<version>-x64.msi`) puts the tray app, the
+terminal client and the brain in `C:\Program Files\Freefall`. The brain
+runs on python.org's signed Python, which comes with it: there is nothing
+else to install. Setup asks for administrator rights once.
+
+- Start menu: **Freefall** opens the tray app. **Freefall (terminal)** is
+  the terminal client, as before.
+- The last page has **Start Freefall now** ticked. The first start opens the
+  setup.
+- Windows 10 or 11, x64, with the Microsoft Edge WebView2 Runtime. Windows 11
+  has it; on Windows 10 it comes with Microsoft Edge.
+
+### Not signed yet: SmartScreen
+
+The installer and the app are not code-signed yet, so Windows warns the
+first time:
+
+1. SmartScreen says "Windows protected your PC" (only for a downloaded
+   file). Click **More info**, then **Run anyway**.
+2. The administrator prompt says "Unknown publisher". Click **Yes**.
+
+Smart App Control (Windows Security > App & browser control), when it is on,
+can block the unsigned app outright, with no Run anyway button. Only the
+brain's Python is signed.
+
+To check a download, compare `Get-FileHash Freefall-<version>-x64.msi` with
+the SHA-256 the build printed.
+
+### Remove
+
+Settings > Apps > Installed apps > Freefall > Uninstall. Quit Freefall from
+the tray first, and turn off "Start at sign-in" if you turned it on (or a
+dead sign-in entry stays behind). These stay, delete them by hand to remove
+everything: `%APPDATA%\Freefall` (settings), the `Freefall/...` keys in
+Credential Manager, and `%USERPROFILE%\.freefall` (consent answers and
+speech models).
+
+### Build the installer
+
+Needs Rust, the .NET SDK (for WiX) and a Python 3.13 that runs pip for the
+brain. Leave `CARGO_TARGET_DIR` unset: the script takes each exe from its
+workspace's own `target` folder.
+
+```powershell
+clients\windows\packaging\build-msi.ps1 -HostPython C:\path\to\python3.13.exe
+```
+
+It writes `clients\windows\packaging\out\Freefall-<version>-x64.msi`, not
+signed, and prints its SHA-256. `check-msi.ps1 -Msi <file>` installs it,
+checks it and removes it (as administrator, on a machine you can throw away).
+
+## What it does today
+
 
 - Lives in the tray. Left click opens the popover, right click opens the menu.
 - Starts and stops the brain on this computer, the same way
@@ -87,7 +141,28 @@ In Drive, Freefall clicks and types on the real screen:
   its brain 300 s a task (`FREEFALL_MAX_SECONDS`, unless you set it) instead
   of 120 s, and waits 320 s. Cloud models keep 120 s.
 
-The companion overlay comes in a later step.
+## The buddy
+
+A small orange Drop on the screen shows what Freefall is doing, like the
+companion on the Mac. Settings > Voice turns it off ("Show the buddy") or
+keeps it still ("Follow my mouse").
+
+- It sits next to the mouse pointer and follows it. With "Follow my mouse"
+  off it stays where it is until a task starts.
+- A label under it says what the voice pill says (Listening, Thinking, how
+  many steps). What it heard and longer replies go in a speech bubble.
+  Done gives a small burst, an error a shake.
+- For each step it flies to the spot it would click or type, with a short
+  trail, and ripples where it lands. In a dry run that is all that happens.
+- When a step needs your OK it shows a countdown. Allow and Deny stay in the
+  popover, so the buddy can never be clicked by mistake.
+- It never takes the focus, every click goes through it to the window below,
+  and it is left out of every screen capture, so the model never sees it.
+- When idle it hides in front of full-screen apps (games, videos), and stops
+  moving after 20 s with nothing new.
+- With Windows animation effects off it jumps instead of flying.
+- One overlay window per monitor. It follows monitors being added, removed
+  or rescaled.
 
 ## Build and run (development)
 

@@ -614,6 +614,7 @@ pub mod debug {
     }
 
     /// The samples of a 24 kHz mono PCM16 WAV.
+    #[cfg(any(debug_assertions, test))]
     pub fn pcm(b: &[u8]) -> Result<Vec<u8>, String> {
         if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
             return Err("not a WAV file".into());

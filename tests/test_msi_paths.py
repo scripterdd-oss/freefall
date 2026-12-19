@@ -28,6 +28,9 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     exe.parent.mkdir(parents=True)
     client = pe(["KERNEL32.dll"])  # a client the import check passes
     exe.write_bytes(client)
+    app = root / "clients/windows-app/target/release/freefall-app.exe"  # the tray app
+    app.parent.mkdir(parents=True)
+    app.write_bytes(client)
     stage = script.parent / "out/stage"
     stage.mkdir(parents=True)
     stale = stage / "stale.txt"

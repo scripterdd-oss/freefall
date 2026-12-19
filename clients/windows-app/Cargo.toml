@@ -16,6 +16,11 @@ publish = false
 name = "freefall-app"
 path = "src/main.rs"
 
+[features]
+# Tauri's production build, as `tauri build` does it. The installer turns it
+# on; plain `cargo build` stays a Tauri development build.
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

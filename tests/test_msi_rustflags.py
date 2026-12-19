@@ -27,6 +27,9 @@ def test_msi_restores_rustflags(tmp_path, original, outcome):
     client = tmp_path / "clients/target/release/freefall-windows.exe"
     client.parent.mkdir(parents=True)
     client.write_bytes(pe(["KERNEL32.dll"]))  # a client the import check passes
+    app = tmp_path / "clients/windows-app/target/release/freefall-app.exe"  # and a tray app
+    app.parent.mkdir(parents=True)
+    app.write_bytes(pe(["KERNEL32.dll"]))
     env = dict(os.environ, CARGO_OUTCOME=outcome)
     if original is None:
         env.pop("RUSTFLAGS", None)

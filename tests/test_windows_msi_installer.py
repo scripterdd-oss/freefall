@@ -44,18 +44,37 @@ def test_the_package_keeps_its_identity():
     assert pkg.find(f"{W}MajorUpgrade") is not None
 
 
-def test_a_start_menu_entry_runs_the_launcher():
+def test_the_start_menu_opens_the_tray_app_and_the_terminal_launcher():
     pkg = wxs().find(f"{W}Package")
     menu = [d for d in pkg.findall(f"{W}StandardDirectory") if d.get("Id") == "ProgramMenuFolder"]
     assert len(menu) == 1
-    (comp,) = menu[0].findall(f"{W}Component")
-    (link,) = comp.findall(f"{W}Shortcut")
-    assert link.get("Name") == "Freefall" and link.get("Target") == "[INSTALLFOLDER]freefall.cmd"
-    assert link.get("WorkingDirectory") == "INSTALLFOLDER"
-    key = comp.find(f"{W}RegistryValue")
-    assert key.get("KeyPath") == "yes" and key.get("Root") == "HKCU"  # ICE43
     feature = pkg.find(f"{W}Feature")
-    assert comp.get("Id") in {r.get("Id") for r in feature.findall(f"{W}ComponentRef")}
+    links = {}
+    for comp in menu[0].findall(f"{W}Component"):
+        (link,) = comp.findall(f"{W}Shortcut")
+        links[link.get("Name")] = link.get("Target")
+        assert link.get("WorkingDirectory") == "INSTALLFOLDER"
+        key = comp.find(f"{W}RegistryValue")
+        assert key.get("KeyPath") == "yes" and key.get("Root") == "HKCU"  # ICE43
+        assert comp.get("Id") in {r.get("Id") for r in feature.findall(f"{W}ComponentRef")}
+    assert links == {
+        "Freefall": "[INSTALLFOLDER]bin\\freefall-app.exe",
+        "Freefall (terminal)": "[INSTALLFOLDER]freefall.cmd",
+    }
+
+
+def test_the_last_page_can_start_the_tray_app_as_the_user():
+    pkg = wxs().find(f"{W}Package")
+    props = {p.get("Id"): p.get("Value") for p in pkg.findall(f"{W}Property")}
+    assert props["WIXUI_EXITDIALOGOPTIONALCHECKBOX"] == "1", "ticked by default"
+    assert props["WixShellExecTarget"] == "[INSTALLFOLDER]bin\\freefall-app.exe"
+    (action,) = [a for a in pkg.findall(f"{W}CustomAction") if a.get("Id") == "StartFreefall"]
+    # From the setup window, as the user who ran setup: never the elevated install.
+    assert action.get("DllEntry") == "WixShellExec" and action.get("Impersonate") == "yes"
+    (step,) = pkg.iter(f"{W}Publish")
+    assert step.get("Dialog") == "ExitDialog" and step.get("Value") == "StartFreefall"
+    assert "NOT Installed" in step.get("Condition"), "not on a repair or removal"
+    assert '$UtilExt = "WixToolset.Util.wixext/$WixVersion"' in SCRIPT and "-ext $UtilExt" in SCRIPT
 
 
 def test_the_installer_has_pages_and_says_where_freefall_went():
@@ -144,7 +163,14 @@ def test_freefall_wxs_defines_nothing_wixui_minimal_defines():
     # SetProperty is a custom action named Set<Id>; the property it sets is not defined.
     clashes = {kind: ours[kind] & WIXUI_MINIMAL_502[kind] for kind in ours}
     assert not any(clashes.values()), clashes
-    assert ours["Property"] == {"ARPURLINFOABOUT", "ARPHELPLINK"}, "the check sees our properties"
+    assert ours["Property"] == {
+        "ARPURLINFOABOUT",
+        "ARPHELPLINK",
+        "ARPPRODUCTICON",
+        "WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT",
+        "WIXUI_EXITDIALOGOPTIONALCHECKBOX",
+        "WixShellExecTarget",
+    }, "the check sees our properties"
 
 
 def test_the_build_pins_the_ui_extension_and_passes_the_license():
@@ -154,10 +180,18 @@ def test_the_build_pins_the_ui_extension_and_passes_the_license():
     assert "{\\rtf1\\ansi" in SCRIPT and ".Replace('{', '\\{').Replace('}', '\\}')" in SCRIPT
 
 
-def test_no_new_program_ships_for_the_start_menu():
-    # The only program the build copies in is the client; cmd.exe runs the launchers.
+def test_the_programs_the_build_ships():
+    # The client and the tray app, both import-checked; cmd.exe runs the launchers.
     copied = re.findall(r"Copy-Item -LiteralPath \(Join-Path [^)]*\"([^\"]+\.exe)\"\)", SCRIPT)
-    assert copied == ["clients\\target\\release\\freefall-windows.exe"]
+    assert copied == [
+        "clients\\target\\release\\freefall-windows.exe",
+        "clients\\windows-app\\target\\release\\freefall-app.exe",
+    ]
+    for exe in ("freefall-windows.exe", "freefall-app.exe"):
+        assert f'imports (Join-Path $Stage "bin\\{exe}")' in SCRIPT, exe
+    # A Tauri production build: a development build names its source folder.
+    assert '"clients\\windows-app\\Cargo.toml") --bin freefall-app --features custom-protocol' in SCRIPT
+    assert 'custom-protocol = ["tauri/custom-protocol"]' in (ROOT / "clients/windows-app/Cargo.toml").read_text()
     assert 'foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\\freefall-brain.cmd"))' in SCRIPT
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"
 
