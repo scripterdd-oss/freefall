@@ -94,6 +94,8 @@
   .switch input:checked + span { background: #ff6a35; }
   .switch input:checked + span::after { transform: translateX(14px); }
   .switch input:focus-visible + span { outline: 2px solid #ff6a35; outline-offset: 2px; }
+  .switch input:disabled + span { opacity: .4; }
+  .switch input:disabled { cursor: default; }
   footer { display: flex; align-items: center; gap: 10px; padding: 12px 22px 18px; border-top: 1px solid #24262b; }
   footer .err { flex: 1; }
 </style>
@@ -170,6 +172,17 @@
           <input class="text" type="password" id="openaiKey" spellcheck="false" autocomplete="off">
         </label>
         <p class="muted" style="margin-top:6px">The same key as the OpenAI model. Saved in Windows Credential Manager on this PC only.</p>
+      </div>
+      <span class="sub-label">The buddy</span>
+      <div class="card">
+        <label class="switchrow">Show the buddy
+          <span class="switch"><input type="checkbox" id="showBuddy" aria-label="Show the buddy"><span></span></span>
+        </label>
+        <p class="muted" style="margin:4px 0 10px">A small drop by your mouse shows what Freefall hears, says and where it clicks. Off: a small pill at the bottom of the screen.</p>
+        <label class="switchrow">Follow my mouse
+          <span class="switch"><input type="checkbox" id="followCursor" aria-label="Follow my mouse"><span></span></span>
+        </label>
+        <p class="muted" style="margin-top:4px">Off: it stays put until a task starts.</p>
       </div>
     </section>
 

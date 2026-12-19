@@ -6,7 +6,8 @@
 //! Consent is the core gate's own question and consent file, the same as
 //! the terminal client: the app only shows the question and passes on the
 //! answer. Esc twice stops the run, and touching the mouse or keyboard
-//! while it drives pauses it, as everywhere.
+//! while it drives pauses it, as everywhere. The app's buddy hears the
+//! brain's labels, what it says and where each step acts (`Event::Live`).
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,8 +16,8 @@ use std::time::Duration;
 
 use freefall_client_core::consent::{self, Gate};
 use freefall_client_core::protocol::Mode;
-use freefall_client_core::runner::{self, Drive, FAKE_TARGET, RunHooks, Speech};
-use freefall_client_core::session::ConfirmAsk;
+use freefall_client_core::runner::{self, AppRun, Drive, FAKE_TARGET, RunHooks, Speech};
+use freefall_client_core::session::{ConfirmAsk, Live, LiveWatch};
 use freefall_windows::win;
 
 pub enum Event {
@@ -32,6 +33,8 @@ pub enum Event {
     /// next screen is taken or the next step runs, so a window shown for
     /// the question can go.
     Answered,
+    /// For the buddy: a label, a line said, or where the next step acts.
+    Live(Live),
 }
 
 /// What the user asked for: typed, or a recording of their voice that the
@@ -110,9 +113,10 @@ pub fn run(
         owner_token,
     };
     let confirm_emit = emit.clone();
+    let live_emit = emit.clone();
     let output = move |line| emit(Event::Line(line));
     let name = freefall_windows::CLIENT_NAME;
-    if drive.is_some() {
+    let drive = drive.map(|_| {
         let confirm: ConfirmAsk = Box::new(move |summary: &str, wait: Duration| {
             while answers.try_recv().is_ok() {}
             confirm_emit(Event::Confirm(summary.to_string(), wait));
@@ -120,16 +124,19 @@ pub fn run(
             confirm_emit(Event::Answered);
             allowed
         });
-        let speech = match request {
-            Request::Speech(s) => Some(s),
-            Request::Text(_) => None,
-        };
-        return runner::run_drive_with_output(name, &a, backends, hooks, speech, Drive { confirm }, output);
-    }
-    match request {
-        Request::Text(_) => runner::run_with_output(name, &a, backends, hooks, output),
-        Request::Speech(speech) => runner::run_speech_with_output(name, &a, backends, hooks, speech, output),
-    }
+        Drive { confirm }
+    });
+    let speech = match request {
+        Request::Speech(s) => Some(s),
+        Request::Text(_) => None,
+    };
+    let live: LiveWatch = Box::new(move |l| live_emit(Event::Live(l)));
+    let app = AppRun {
+        speech,
+        drive,
+        live: Some(live),
+    };
+    runner::run_app_with_output(name, &a, backends, hooks, app, output)
 }
 
 /// The Windows client's own line about what is shared and how to stop,

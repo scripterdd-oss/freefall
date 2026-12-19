@@ -6,7 +6,7 @@ let shape = "";
 
 function icon(state) {
   const box = $("icon");
-  const want = state === "listen" ? "bars" : state === "think" ? "ring" : "dot";
+  const want = state === "listen" ? "bars" : state === "think" || state === "work" ? "ring" : "dot";
   if (want === shape) return;
   shape = want;
   box.innerHTML = "";

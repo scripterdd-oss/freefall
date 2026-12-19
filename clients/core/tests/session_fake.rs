@@ -12,7 +12,7 @@ use freefall_client_core::plan::PlannedEvent;
 use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use freefall_client_core::protocol::*;
 use freefall_client_core::safety::{ConfirmPolicy, Decision, UserEvent, UserEventKind};
-use freefall_client_core::session::ConfirmAsk;
+use freefall_client_core::session::{ConfirmAsk, Live};
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
 use freefall_client_core::{Client, ClientConfig};
 use serde_json::{Value, json};
@@ -1220,4 +1220,55 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     );
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
+}
+
+#[test]
+fn the_overlay_hears_labels_lines_said_and_where_each_command_acts() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, true);
+    h.tree.borrow_mut().push(button("Search", [600, 300, 80, 30], true));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let s = seen.clone();
+    c.set_live(Box::new(move |l| s.borrow_mut().push(l)));
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    brain.say(
+        "computer.label.updated",
+        json!({"label": "Working", "detail": "Pressing Search"}),
+    );
+    c.pump(T).unwrap();
+    brain.say("say", json!({"text": "On it"}));
+    c.pump(T).unwrap();
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c1", "line": "click 10 10", "frame_seq": 1, "mode": "dry-run"},
+            {"cmd_id": "c2", "line": "type \"hi\"", "frame_seq": 1, "mode": "dry-run"},
+            {"cmd_id": "c3", "line": "press #1", "frame_seq": 1, "mode": "dry-run", "element": {"table": "t1", "n": 1}},
+        ]),
+    );
+    assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
+    let seen = seen.borrow();
+    assert_eq!(
+        seen[..2],
+        [
+            Live::Label {
+                label: "Working".into(),
+                detail: Some("Pressing Search".into())
+            },
+            Live::Say("On it".into()),
+        ]
+    );
+    // Global points: the click at frame pixel (10, 10), the press at the
+    // button's centre (frame 640, 315). Typing acts at no point.
+    let (sx, sy) = (816.0 / 1280.0, 516.0 / 800.0);
+    let at = |px: f64, py: f64| Live::Point {
+        x: 92.0 + (px + 0.5) * sx,
+        y: 92.0 + (py + 0.5) * sy,
+    };
+    assert_eq!(seen[2..], [at(10.0, 10.0), at(640.0, 315.0)]);
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    assert!(h.posted.borrow().is_empty(), "dry-run never posts");
 }

@@ -90,6 +90,23 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 /// returns their answer. No answer in time must be a no.
 pub type ConfirmAsk = Box<dyn FnMut(&str, Duration) -> bool>;
 
+/// What the app's overlay shows while a task runs. Local only: nothing here
+/// goes to the brain or a model.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Live {
+    /// The brain's label (Thinking, Working, Paused...) and its detail.
+    Label { label: String, detail: Option<String> },
+    /// A line the agent says to the user.
+    Say(String),
+    /// Where the next command acts, in global screen pixels, just before it
+    /// runs. A dry run reports it too, though nothing happens there.
+    Point { x: f64, y: f64 },
+}
+
+/// Sees every [`Live`] as it happens (the app's overlay). It must return at
+/// once: the session waits for it.
+pub type LiveWatch = Box<dyn FnMut(Live)>;
+
 /// How long the user gets to answer: a little under the brain's countdown,
 /// so the reply lands before the brain gives up (a missing reply is a no).
 pub fn confirm_wait(countdown_s: f64) -> Duration {
@@ -162,6 +179,8 @@ pub struct Client<T: Transport> {
     /// Set by the app in drive mode: confirmations ask the user instead of
     /// following `cfg.confirm`.
     confirm_ask: Option<ConfirmAsk>,
+    /// The app's overlay, told what happens as it happens.
+    live: Option<LiveWatch>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -194,6 +213,7 @@ impl<T: Transport> Client<T> {
             stopped: false,
             monitor: None,
             confirm_ask: None,
+            live: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -459,8 +479,15 @@ impl<T: Transport> Client<T> {
                     self.release_input();
                 }
                 self.labels.push(l.label.clone());
+                self.tell(Live::Label {
+                    label: l.label.clone(),
+                    detail: l.detail.clone(),
+                });
             }
-            BrainEvent::Say(s) => self.said.push(s.text.clone()),
+            BrainEvent::Say(s) => {
+                self.said.push(s.text.clone());
+                self.tell(Live::Say(s.text.clone()));
+            }
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
@@ -592,6 +619,12 @@ impl<T: Transport> Client<T> {
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
         let events = plan::plan(&line, &mapping)?;
+        if let Some((x, y)) = events.iter().find_map(|e| match e {
+            plan::PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
+            _ => None,
+        }) {
+            self.tell(Live::Point { x, y });
+        }
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
@@ -655,6 +688,18 @@ impl<T: Transport> Client<T> {
     /// policy (the app's drive mode, after the user allowed Drive).
     pub fn set_confirm_ask(&mut self, ask: ConfirmAsk) {
         self.confirm_ask = Some(ask);
+    }
+
+    /// Tell `watch` labels, lines said and where each command acts (the
+    /// app's overlay).
+    pub fn set_live(&mut self, watch: LiveWatch) {
+        self.live = Some(watch);
+    }
+
+    fn tell(&mut self, l: Live) {
+        if let Some(watch) = self.live.as_mut() {
+            watch(l);
+        }
     }
 
     /// The answer to one `confirm.request`. Without an ask: the policy.
@@ -780,6 +825,9 @@ impl<T: Transport> Client<T> {
             );
         }
         let read_back = json!({ "role": current.role, "title": current.title, "label": current.label });
+        if let Ok((x, y)) = m.to_global(current.x + current.w / 2, current.y + current.h / 2) {
+            self.tell(Live::Point { x, y });
+        }
         if self.cfg.mode == Mode::DryRun {
             let verb = match action {
                 AxAction::Press => "press",

@@ -19,7 +19,7 @@ use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
-use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, ConfirmAsk, UserMonitor};
+use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, ConfirmAsk, LiveWatch, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -234,7 +234,7 @@ pub fn run_with_output(
     output: impl FnMut(String),
 ) -> Result<(), String> {
     let request = a.text.as_deref().map(Request::Text);
-    run_request(client_name, a, backends, hooks, request, None, output)
+    run_request(client_name, a, backends, hooks, request, None, None, output)
 }
 
 /// [`run_with_output`] with a recording in place of `--text` (which it
@@ -255,6 +255,7 @@ pub fn run_speech_with_output(
         hooks,
         Some(Request::Speech(speech)),
         None,
+        None,
         output,
     )
 }
@@ -272,16 +273,60 @@ pub fn run_drive_with_output(
     drive: Drive,
     output: impl FnMut(String),
 ) -> Result<(), String> {
+    let request = drive_request(a, speech)?;
+    run_request(
+        client_name,
+        a,
+        backends,
+        hooks,
+        Some(request),
+        Some(drive),
+        None,
+        output,
+    )
+}
+
+fn drive_request<'a>(a: &'a Args, speech: Option<&'a Speech>) -> Result<Request<'a>, String> {
     if a.mode != Mode::Drive {
         return Err("run_drive_with_output runs drive mode only".into());
     }
-    let request = match speech {
+    Ok(match speech {
         Some(s) => Request::Speech(s),
         None => Request::Text(a.text.as_deref().ok_or("drive needs a request: text or a recording")?),
-    };
-    run_request(client_name, a, backends, hooks, Some(request), Some(drive), output)
+    })
 }
 
+/// What the app adds to a run: a recording in place of `--text`, the drive
+/// consent, and a watcher for its overlay.
+pub struct AppRun<'a> {
+    pub speech: Option<&'a Speech>,
+    /// Drive mode, as [`run_drive_with_output`]: `a.mode` must be
+    /// [`Mode::Drive`]. None: the mode's own policy, as [`run_with_output`].
+    pub drive: Option<Drive>,
+    /// Sees labels, lines said and where each command acts while the task
+    /// runs.
+    pub live: Option<LiveWatch>,
+}
+
+/// The app's run: [`run_with_output`], [`run_speech_with_output`] or
+/// [`run_drive_with_output`], as `app` asks, with its overlay watching.
+pub fn run_app_with_output(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    app: AppRun,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    let request = match (&app.drive, app.speech) {
+        (Some(_), speech) => Some(drive_request(a, speech)?),
+        (None, Some(s)) => Some(Request::Speech(s)),
+        (None, None) => a.text.as_deref().map(Request::Text),
+    };
+    run_request(client_name, a, backends, hooks, request, app.drive, app.live, output)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_request(
     client_name: &str,
     a: &Args,
@@ -289,6 +334,7 @@ fn run_request(
     mut hooks: RunHooks,
     request: Option<Request>,
     drive: Option<Drive>,
+    live: Option<LiveWatch>,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
@@ -331,6 +377,9 @@ fn run_request(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(watch) = live {
+        c.set_live(watch);
+    }
     if let Some(ask) = ask {
         c.set_confirm_ask(ask);
     }

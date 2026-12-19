@@ -4,7 +4,7 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const $ = (id) => document.getElementById(id);
-let state = null; // get_setup: providers, provider, model, onboarded, allow_drive
+let state = null; // get_setup: providers, provider, model, onboarded, allow_drive, show_buddy, follow_cursor
 let page = 0;
 let reached = 0;
 let replacing = false;
@@ -303,6 +303,7 @@ function show(n) {
     replacingOpenai = false;
     renderVoice();
   }
+  if (n === 2) renderBuddy();
   if (n === 3) renderPrivacy();
   if (n === 4) renderDrive();
   if (n === 5) $("prompt").focus();
@@ -329,6 +330,27 @@ async function setDrive(allow) {
     showError(e);
   }
   renderDrive();
+}
+
+// Settings > Voice > The buddy: saved at once.
+function renderBuddy() {
+  $("showBuddy").checked = state.show_buddy;
+  $("followCursor").checked = state.follow_cursor;
+  $("followCursor").disabled = !state.show_buddy;
+}
+
+async function setBuddy() {
+  showError("");
+  const show = $("showBuddy").checked;
+  const follow = $("followCursor").checked;
+  try {
+    await invoke("set_buddy", { show, follow });
+    state.show_buddy = show;
+    state.follow_cursor = follow;
+  } catch (e) {
+    showError(e);
+  }
+  renderBuddy();
 }
 
 // Save the model (and the key, when one was pasted) before leaving pages 1-2.
@@ -508,6 +530,8 @@ $("allowDrive").addEventListener("change", (e) => {
   }
 });
 $("driveYes").addEventListener("click", () => setDrive(true));
+$("showBuddy").addEventListener("change", setBuddy);
+$("followCursor").addEventListener("change", setBuddy);
 $("driveNo").addEventListener("click", renderDrive);
 $("accept").addEventListener("click", () => answer(true));
 $("deny").addEventListener("click", () => answer(false));

@@ -1,5 +1,5 @@
-//! The app's settings: which model plans, the voice, and whether Freefall
-//! may drive (off until the user turns it on). Kept in
+//! The app's settings: which model plans, the voice, the buddy, and whether
+//! Freefall may drive (off until the user turns it on). Kept in
 //! `%APPDATA%\Freefall\settings.json`. API keys are never here: they live in
 //! Windows Credential Manager (`creds`).
 
@@ -95,6 +95,12 @@ pub struct Settings {
     /// The popover's pick: "dry-run" or "drive". Drive counts only while
     /// `allow_drive` is on and the model is not the Demo.
     pub mode: String,
+    /// The buddy by the mouse (overlay.rs). Off: the small pill at the
+    /// bottom of the screen says what happens instead.
+    pub show_buddy: bool,
+    /// The buddy follows the mouse while nothing runs. Off: it stays put
+    /// until a task starts.
+    pub follow_cursor: bool,
 }
 
 /// Speech to text on this PC: the brain's default on-device model.
@@ -113,6 +119,8 @@ impl Default for Settings {
             talk_keys: crate::hotkey::DEFAULT_KEYS.into(),
             allow_drive: false,
             mode: "dry-run".into(),
+            show_buddy: true,
+            follow_cursor: true,
         }
     }
 }
@@ -284,6 +292,15 @@ mod tests {
         s.provider = "Demo".into();
         assert!(!s.drive(), "the Demo model never drives");
         assert!(s.drive_blocked().unwrap().contains("Demo"));
+    }
+
+    #[test]
+    fn the_buddy_is_on_and_follows_unless_turned_off() {
+        // An older settings file has no buddy settings: both on.
+        let old: Settings = serde_json::from_str(r#"{"provider":"Demo","model":"","onboarded":true}"#).unwrap();
+        assert!(old.show_buddy && old.follow_cursor);
+        let off: Settings = serde_json::from_str(r#"{"show_buddy":false,"follow_cursor":false}"#).unwrap();
+        assert!(!off.show_buddy && !off.follow_cursor);
     }
 
     #[test]

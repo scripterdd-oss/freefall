@@ -7,9 +7,10 @@
 //! popover; then each send, delete, pay or password step waits for the
 //! user's Allow on the popover's ask card.
 //!
-//! A small pill at the bottom of the screen says what happens. It never
-//! takes the focus or the mouse, and it is left out of every screen capture,
-//! so the model never sees it.
+//! The buddy by the mouse (overlay.rs) says what happens; with the buddy
+//! off in Settings > Voice, a small pill at the bottom of the screen does.
+//! Neither takes the focus or the mouse, and both are left out of every
+//! screen capture, so the model never sees them.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -21,6 +22,7 @@ use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow};
 
 use crate::hotkey::{Hotkey, Keys, Talk};
 use crate::mic::Recorder;
+use crate::overlay::{self, Show};
 use crate::test_run::{self, Event, Request};
 use crate::{App, POPOVER, Phase, begin_start, lock, show_popover, start_blocking};
 
@@ -60,7 +62,7 @@ pub struct Asking {
 
 #[derive(Clone, Serialize)]
 struct PillEvent {
-    /// listen, think, done, error or hint
+    /// listen, think, work, wait, done, error or hint
     state: &'static str,
     text: String,
     level: f32,
@@ -155,7 +157,19 @@ pub fn down(app: &AppHandle) {
             } else {
                 "Listening"
             };
-            if full != said_full || !full {
+            if overlay::on(&app) {
+                if full != said_full {
+                    said_full = full;
+                    overlay::send(
+                        &app,
+                        Show::State {
+                            state: "listening",
+                            text: text.into(),
+                        },
+                    );
+                }
+                overlay::send(&app, Show::Level { level });
+            } else if full != said_full || !full {
                 said_full = full;
                 let _ = app.emit_to(
                     PILL,
@@ -226,12 +240,12 @@ pub fn typed(app: &AppHandle, text: String) -> Result<(), String> {
     Ok(())
 }
 
-/// What the pill says while a run works.
-fn working(drive: bool) -> &'static str {
+/// What the pill says while a run works: its kind and text.
+fn working(drive: bool) -> (&'static str, &'static str) {
     if drive {
-        "Working. Esc twice stops."
+        ("work", "Working. Esc twice stops.")
     } else {
-        "Thinking..."
+        ("think", "Thinking...")
     }
 }
 
@@ -244,16 +258,12 @@ fn run(app: &AppHandle, request: Request) {
         (s.drive(), s.drive_seconds())
     };
     let starting = lock(&state.brain).phase != Phase::Running;
-    pill(
-        app,
-        "think",
-        if starting {
-            "Starting the brain..."
-        } else {
-            working(drive)
-        },
-        None,
-    );
+    let (kind, text) = if starting {
+        ("think", "Starting the brain...")
+    } else {
+        working(drive)
+    };
+    pill(app, kind, text, None);
     if matches!(request, Request::Speech(_)) {
         *lock(&state.talk.last) = None;
     }
@@ -265,7 +275,8 @@ fn run(app: &AppHandle, request: Request) {
             let b = lock(&state.brain);
             (b.url.clone().ok_or("The brain stopped.")?, b.owner_token.clone())
         };
-        pill(app, "think", working(drive), None);
+        let (kind, text) = working(drive);
+        pill(app, kind, text, None);
         let (tx, rx) = mpsc::channel();
         *lock(&state.answer) = Some(tx);
         let out = app.clone();
@@ -276,6 +287,7 @@ fn run(app: &AppHandle, request: Request) {
             Event::Ask(q) => ask(&out, q),
             Event::Confirm(summary, wait) => confirm(&out, summary, wait),
             Event::Answered => answered(&out, drive),
+            Event::Live(l) => overlay::live(&out, l, drive),
         });
         test_run::run(
             &url,
@@ -332,9 +344,16 @@ fn on_line(
         escaped.store(true, Ordering::SeqCst);
     } else if let Some(heard) = line.strip_prefix("heard: ") {
         *lock(&app.state::<App>().talk.last) = Some(format!("You said: {heard}"));
-        pill(app, "think", format!("Heard: {heard}"), None);
+        if overlay::on(app) {
+            overlay::send(app, Show::Heard { text: heard.into() });
+        } else {
+            pill(app, "think", format!("Heard: {heard}"), None);
+        }
     } else if let Some(said) = line.strip_prefix("say: ") {
-        pill(app, "think", said, None);
+        // The buddy hears what is said from the session (Event::Live).
+        if !overlay::on(app) {
+            pill(app, "think", said, None);
+        }
     } else if line.contains(" ok=true") {
         planned.fetch_add(1, Ordering::SeqCst);
     }
@@ -353,7 +372,7 @@ fn ask(app: &AppHandle, question: String) {
         text: q,
         until: None,
     });
-    pill(app, "think", "Answer the question in Freefall", None);
+    pill(app, "wait", "Answer the question in Freefall", None);
     let _ = app.emit_to(POPOVER, "talk", ());
     if let Some(window) = app.get_webview_window(POPOVER) {
         show_popover(&window, None);
@@ -368,10 +387,17 @@ fn confirm(app: &AppHandle, summary: String, wait: Duration) {
     state.talk.front.store(imp::foreground(), Ordering::SeqCst);
     *lock(&state.talk.asking) = Some(Asking {
         kind: "confirm",
-        text: summary,
+        text: summary.clone(),
         until: Some(Instant::now() + wait),
     });
-    pill(app, "think", "Allow or deny the step in Freefall", None);
+    pill(app, "wait", "Allow or deny the step in Freefall", None);
+    overlay::send(
+        app,
+        Show::Ask {
+            text: summary,
+            secs: wait.as_secs_f64(),
+        },
+    );
     let _ = app.emit_to(POPOVER, "talk", ());
     if let Some(window) = app.get_webview_window(POPOVER) {
         show_popover(&window, None);
@@ -392,16 +418,22 @@ fn answered(app: &AppHandle, drive: bool) {
     imp::restore_foreground(state.talk.front.load(Ordering::SeqCst));
     // Let the popover leave the screen before the capture.
     std::thread::sleep(Duration::from_millis(250));
-    pill(app, "think", working(drive), None);
+    let (kind, text) = working(drive);
+    pill(app, kind, text, None);
 }
 
 /// Show the pill with `text`; hide it after `secs` (None: until the next
-/// call). Never call it holding an App lock.
+/// call). With the buddy on, the buddy says it and the pill stays hidden.
+/// Never call it holding an App lock.
 pub fn pill(app: &AppHandle, state: &'static str, text: impl AsRef<str>, secs: Option<u64>) {
+    let shown = PILL_SHOWN.fetch_add(1, Ordering::SeqCst) + 1;
     let Some(window) = app.get_webview_window(PILL) else {
         return;
     };
-    let shown = PILL_SHOWN.fetch_add(1, Ordering::SeqCst) + 1;
+    if overlay::on(app) {
+        imp::hide(&window);
+        return overlay::status(app, state, text.as_ref(), secs);
+    }
     let _ = app.emit_to(
         PILL,
         "pill",
@@ -451,7 +483,7 @@ pub fn init_pill(app: &AppHandle) {
 }
 
 #[cfg(windows)]
-mod imp {
+pub(crate) mod imp {
     use tauri::WebviewWindow;
     use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -517,7 +549,7 @@ mod imp {
 }
 
 #[cfg(not(windows))]
-mod imp {
+pub(crate) mod imp {
     use tauri::WebviewWindow;
     pub fn show(w: &WebviewWindow) {
         let _ = w.show();

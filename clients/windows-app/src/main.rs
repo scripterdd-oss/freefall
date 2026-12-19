@@ -15,7 +15,11 @@
 //! also takes a typed request. Both are dry runs until the user allows Drive
 //! in Settings > Drive and picks Drive in the popover; a drive run asks in
 //! the popover before each send, delete, pay or password step. The setup's
-//! test is always a dry run. The overlay comes in a later step.
+//! test is always a dry run.
+//!
+//! The buddy (overlay.rs): a small orange Drop by the mouse that flies to
+//! where each step acts and says what Freefall does. It never takes a click
+//! and no screen capture shows it. Allow and Deny stay in the popover.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -23,6 +27,7 @@ mod creds;
 mod hotkey;
 mod local;
 mod mic;
+mod overlay;
 mod settings;
 mod talk;
 mod test_run;
@@ -510,6 +515,8 @@ struct SetupState {
     model: String,
     onboarded: bool,
     allow_drive: bool,
+    show_buddy: bool,
+    follow_cursor: bool,
 }
 
 #[tauri::command]
@@ -527,7 +534,23 @@ fn get_setup(app: AppHandle) -> SetupState {
         model: s.model,
         onboarded: s.onboarded,
         allow_drive: s.allow_drive,
+        show_buddy: s.show_buddy,
+        follow_cursor: s.follow_cursor,
     }
+}
+
+/// Settings > Voice: the buddy by the mouse, and whether it follows the
+/// mouse while nothing runs. Off: the pill at the bottom of the screen.
+#[tauri::command]
+fn set_buddy(app: AppHandle, show: bool, follow: bool) -> Result<(), String> {
+    let state = app.state::<App>();
+    let mut next = lock(&state.settings).clone();
+    next.show_buddy = show;
+    next.follow_cursor = follow;
+    settings::save(&next)?;
+    *lock(&state.settings) = next;
+    overlay::apply(&app);
+    Ok(())
 }
 
 /// Settings > Drive: let Freefall use the mouse and keyboard. The page
@@ -697,17 +720,26 @@ fn run_test(app: AppHandle, text: String) -> Result<(), String> {
                 (b.url.clone().ok_or("The brain stopped.")?, b.owner_token.clone())
             };
             let lines = send.clone();
+            let buddy = app.clone();
             let emit: test_run::Emit = Arc::new(move |e| match e {
                 test_run::Event::Line(l) => lines("line", l),
                 test_run::Event::Ask(q) => lines("ask", q),
                 // A dry run never asks before a step.
                 test_run::Event::Confirm(..) | test_run::Event::Answered => {}
+                // The buddy flies to each planned step.
+                test_run::Event::Live(l) => overlay::live(&buddy, l, false),
             });
             test_run::run(&url, token, &test_run::Request::Text(text), None, rx, None, emit)
         })();
         let state = app.state::<App>();
         *lock(&state.answer) = None;
         state.busy.store(false, Ordering::SeqCst);
+        let (kind, said) = if result.is_ok() {
+            ("done", "Done")
+        } else {
+            ("error", "Stopped")
+        };
+        overlay::status(&app, kind, said, Some(4));
         match result {
             Ok(()) => send("done", "Done. Freefall planned and did nothing on your screen.".into()),
             Err(e) => send("error", e),
@@ -957,6 +989,11 @@ fn main() {
                 let _ = debug_talk(app.clone());
                 return;
             }
+            // Development builds: a short scripted task on the buddy.
+            if cfg!(debug_assertions) && args.iter().any(|a| a == overlay::debug::ARG) {
+                overlay::debug::demo(app, &args);
+                return;
+            }
             if let Some(window) = app.get_webview_window(POPOVER) {
                 show_popover(&window, None);
             }
@@ -992,7 +1029,9 @@ fn main() {
             finish_setup,
             set_drive,
             set_mode,
-            ask_text
+            ask_text,
+            set_buddy,
+            overlay::buddy_screen
         ])
         .setup(move |app| {
             let handle = app.handle();
@@ -1052,6 +1091,7 @@ fn main() {
                 })
                 .build(handle)?;
             talk::init_pill(handle);
+            overlay::init(handle);
             // Keys another app holds: the popover and Settings > Voice say so.
             let _ = talk::apply(handle);
             // A first launch opens the setup, later ones show where Freefall
