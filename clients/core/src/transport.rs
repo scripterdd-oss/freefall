@@ -4,9 +4,12 @@
 //! (127.0.0.1, ::1 or localhost). A remote brain over `wss://` is a later,
 //! opt-in step.
 
+use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tungstenite::{Message, WebSocket};
@@ -216,42 +219,26 @@ impl Drop for Pipe {
     }
 }
 
-pub struct WsTransport {
+/// How often the keeper answers the brain's pings while the session reads
+/// nothing. The brain pings every 20 s and drops a link whose pong is 20 s
+/// late; a session stops reading while it asks the user (the consent question,
+/// the ask card, up to 58 s) or types a long line.
+const KEEP_EVERY: Duration = Duration::from_secs(2);
+
+/// Messages the keeper may hold for the session; past this it stops reading
+/// and TCP holds the brain back.
+const HELD_MAX: usize = 256;
+
+struct Link {
     ws: WebSocket<Pipe>,
     close_reason: Option<String>,
+    /// What the keeper read while the session was not reading, oldest first.
+    held: VecDeque<Result<Incoming, String>>,
 }
 
-impl WsTransport {
-    pub fn connect(url: &str, timeout: Duration) -> Result<Self, String> {
-        let addr = loopback_addr(url)?;
-        let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("cannot reach the brain: {e}"))?;
-        stream.set_nodelay(true).ok();
-        let mut pipe = Pipe::new(stream).map_err(|e| e.to_string())?;
-        pipe.block_until = Some(deadline_after(timeout));
-        let (mut ws, _resp) = tungstenite::client::client(url, pipe).map_err(|e| format!("handshake failed: {e}"))?;
-        ws.get_mut().block_until = None;
-        Ok(WsTransport { ws, close_reason: None })
-    }
-}
-
-#[cfg(test)]
-impl WsTransport {
-    fn socket_read_timeout(&self) -> Option<Duration> {
-        self.ws.get_ref().tcp.read_timeout().unwrap()
-    }
-}
-
-impl Transport for WsTransport {
-    fn send_text(&mut self, text: String) -> Result<(), String> {
-        self.ws.send(Message::text(text)).map_err(|e| e.to_string())
-    }
-    fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String> {
-        self.ws.send(Message::binary(bytes)).map_err(|e| e.to_string())
-    }
-    fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
-        // At least 1 ms, as when recv waited with SO_RCVTIMEO: bytes the brain
-        // already sent still get read by a zero-timeout recv.
-        let deadline = deadline_after(timeout.max(Duration::from_millis(1)));
+impl Link {
+    /// One message, waiting until `deadline` at most.
+    fn read(&mut self, deadline: Instant) -> Result<Option<Incoming>, String> {
         loop {
             return match self.ws.read() {
                 Ok(Message::Text(t)) => Ok(Some(Incoming::Text(t.as_str().to_string()))),
@@ -260,7 +247,8 @@ impl Transport for WsTransport {
                     self.close_reason = frame.map(|f| f.reason.to_string()).filter(|r| !r.is_empty());
                     Ok(Some(Incoming::Closed))
                 }
-                Ok(_) => continue, // ping/pong: tungstenite answers on the next write
+                // A ping queues its pong, which the next read or write sends.
+                Ok(_) => continue,
                 // Only the pipe says WouldBlock (nothing buffered yet); a timeout
                 // from the socket itself is an error, not "nothing arrived".
                 Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
@@ -278,8 +266,109 @@ impl Transport for WsTransport {
             };
         }
     }
+
+    /// Read what has arrived without waiting, so pings get their pongs, and
+    /// hold every message for the session in order. False once the link ended.
+    fn keep(&mut self) -> bool {
+        while self.held.len() < HELD_MAX {
+            if matches!(self.held.back(), Some(Ok(Incoming::Closed) | Err(_))) {
+                return false;
+            }
+            match self.read(Instant::now()) {
+                Ok(None) => break,
+                Ok(Some(m)) => self.held.push_back(Ok(m)),
+                Err(e) => self.held.push_back(Err(e)),
+            }
+        }
+        // A pong queued by the last ping read goes out now.
+        let _ = self.ws.flush();
+        !matches!(self.held.back(), Some(Ok(Incoming::Closed) | Err(_)))
+    }
+}
+
+/// The WebSocket to the brain. A keeper thread answers the brain's pings
+/// while the session is busy elsewhere, and holds what it read for `recv`.
+pub struct WsTransport {
+    link: Arc<Mutex<Link>>,
+    /// Dropping the sender stops the keeper.
+    keeper: Option<(Sender<()>, JoinHandle<()>)>,
+}
+
+fn lock(link: &Mutex<Link>) -> MutexGuard<'_, Link> {
+    link.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl WsTransport {
+    pub fn connect(url: &str, timeout: Duration) -> Result<Self, String> {
+        let addr = loopback_addr(url)?;
+        let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("cannot reach the brain: {e}"))?;
+        stream.set_nodelay(true).ok();
+        let mut pipe = Pipe::new(stream).map_err(|e| e.to_string())?;
+        pipe.block_until = Some(deadline_after(timeout));
+        let (mut ws, _resp) = tungstenite::client::client(url, pipe).map_err(|e| format!("handshake failed: {e}"))?;
+        ws.get_mut().block_until = None;
+        let link = Arc::new(Mutex::new(Link {
+            ws,
+            close_reason: None,
+            held: VecDeque::new(),
+        }));
+        let (stop, stopped) = channel::<()>();
+        let kept = Arc::clone(&link);
+        let keeper = std::thread::Builder::new()
+            .name("brain-socket-keeper".into())
+            .spawn(move || {
+                while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(KEEP_EVERY) {
+                    if !lock(&kept).keep() {
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(WsTransport {
+            link,
+            keeper: Some((stop, keeper)),
+        })
+    }
+}
+
+impl Drop for WsTransport {
+    fn drop(&mut self) {
+        // The keeper lets go of the link, so the socket closes with this.
+        if let Some((stop, keeper)) = self.keeper.take() {
+            drop(stop);
+            let _ = keeper.join();
+        }
+    }
+}
+
+#[cfg(test)]
+impl WsTransport {
+    fn socket_read_timeout(&self) -> Option<Duration> {
+        lock(&self.link).ws.get_ref().tcp.read_timeout().unwrap()
+    }
+}
+
+impl Transport for WsTransport {
+    fn send_text(&mut self, text: String) -> Result<(), String> {
+        lock(&self.link).ws.send(Message::text(text)).map_err(|e| e.to_string())
+    }
+    fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        lock(&self.link)
+            .ws
+            .send(Message::binary(bytes))
+            .map_err(|e| e.to_string())
+    }
+    fn recv(&mut self, timeout: Duration) -> Result<Option<Incoming>, String> {
+        let mut link = lock(&self.link);
+        if let Some(held) = link.held.pop_front() {
+            return held.map(Some);
+        }
+        // At least 1 ms, as when recv waited with SO_RCVTIMEO: bytes the brain
+        // already sent still get read by a zero-timeout recv.
+        link.read(deadline_after(timeout.max(Duration::from_millis(1))))
+    }
     fn close_reason(&self) -> Option<String> {
-        self.close_reason.clone()
+        lock(&self.link).close_reason.clone()
     }
 }
 
@@ -428,6 +517,47 @@ mod tests {
         );
         assert_eq!(t.recv(Duration::from_millis(20)).unwrap(), None);
         assert_eq!(t.socket_read_timeout(), None);
+        drop(t);
+        brain.join().unwrap();
+    }
+
+    #[test]
+    fn ws_answers_pings_while_the_session_reads_nothing() {
+        // The brain drops a link whose pong is 20 s late. While the user
+        // answers the ask card (up to 58 s) the session reads nothing; the
+        // keeper still answers, and what arrived meanwhile stays in order.
+        let (ponged_tx, ponged) = channel();
+        let (url, brain) = brain(move |mut ws| {
+            ws.get_mut().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            ws.send(Message::text("before")).unwrap();
+            ws.send(Message::Ping(b"there?".to_vec().into())).unwrap();
+            loop {
+                match ws.read() {
+                    Ok(Message::Pong(p)) => {
+                        ponged_tx.send(p.to_vec()).unwrap();
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(e) => panic!("no pong: {e}"),
+                }
+            }
+            ws.send(Message::text("after")).unwrap();
+            let _ = ws.read();
+        });
+        let mut t = WsTransport::connect(&url, Duration::from_secs(5)).unwrap();
+        // No recv here: the pong comes from the keeper alone.
+        let pong = ponged
+            .recv_timeout(KEEP_EVERY * 3)
+            .expect("the keeper answered the ping");
+        assert_eq!(pong, b"there?");
+        assert_eq!(
+            t.recv(Duration::from_secs(5)).unwrap(),
+            Some(Incoming::Text("before".into()))
+        );
+        assert_eq!(
+            t.recv(Duration::from_secs(5)).unwrap(),
+            Some(Incoming::Text("after".into()))
+        );
         drop(t);
         brain.join().unwrap();
     }
