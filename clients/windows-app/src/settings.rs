@@ -101,6 +101,10 @@ pub struct Settings {
     /// The buddy follows the mouse while nothing runs. Off: it stays put
     /// until a task starts.
     pub follow_cursor: bool,
+    /// Listen for "freefall" (wake.rs): the microphone stays open and the
+    /// speech model on this PC checks each phrase. Off until the user turns
+    /// it on, and never while the voice is off.
+    pub wake_word: bool,
 }
 
 /// Speech to text on this PC: the brain's default on-device model.
@@ -121,6 +125,7 @@ impl Default for Settings {
             mode: "dry-run".into(),
             show_buddy: true,
             follow_cursor: true,
+            wake_word: false,
         }
     }
 }
@@ -202,6 +207,11 @@ impl Settings {
     /// Requests drive: the user picked Drive and it is allowed.
     pub fn drive(&self) -> bool {
         self.mode == "drive" && self.drive_blocked().is_none()
+    }
+
+    /// Listen for "freefall" now: turned on, and the voice is not off.
+    pub fn wake(&self) -> bool {
+        self.wake_word && self.voice() != "off"
     }
 
     /// What a brain is started with: when it changes, the brain restarts.
@@ -301,6 +311,20 @@ mod tests {
         assert!(old.show_buddy && old.follow_cursor);
         let off: Settings = serde_json::from_str(r#"{"show_buddy":false,"follow_cursor":false}"#).unwrap();
         assert!(!off.show_buddy && !off.follow_cursor);
+    }
+
+    #[test]
+    fn the_wake_word_is_off_until_turned_on_and_never_with_the_voice_off() {
+        // An older settings file has no wake word: off.
+        let old: Settings = serde_json::from_str(r#"{"provider":"Demo","model":"","onboarded":true}"#).unwrap();
+        assert!(!old.wake_word && !old.wake());
+        let mut s = Settings {
+            wake_word: true,
+            ..Settings::default()
+        };
+        assert!(s.wake());
+        s.voice = "off".into();
+        assert!(!s.wake(), "voice off: Freefall never records you");
     }
 
     #[test]

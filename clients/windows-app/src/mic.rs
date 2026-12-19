@@ -1,10 +1,12 @@
 //! The microphone, for hold to talk: the default recording device through
 //! WASAPI in shared mode. Windows converts it to what the brain takes
 //! (24 kHz mono PCM16), so nothing here resamples. The recording stays in
-//! this process until the run sends it, after the consent step.
+//! this process until the run sends it, after the consent step. `stream`
+//! hands the sound out as it comes, for the wake word (wake.rs).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -74,6 +76,23 @@ impl Drop for Recorder {
     }
 }
 
+/// The microphone as it comes, for the wake word: chunks of PCM go to `tx`
+/// until `stop` is set, the receiver is gone or the device goes away (the
+/// thread then ends). Fails at once like `Recorder::start`.
+pub fn stream(stop: Arc<AtomicBool>, tx: Sender<Vec<u8>>) -> Result<JoinHandle<()>, String> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let s = stop.clone();
+    let thread = std::thread::spawn(move || imp::stream(&s, ready_tx, tx));
+    match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => Ok(thread),
+        Ok(Err(e)) => Err(e),
+        Err(_) => {
+            stop.store(true, Ordering::SeqCst);
+            Err("The microphone did not start.".into())
+        }
+    }
+}
+
 /// Peak of a PCM16 chunk, 0.0 to 1.0.
 fn peak(pcm: &[u8]) -> f32 {
     pcm.chunks_exact(2)
@@ -109,6 +128,85 @@ mod imp {
         }
     }
 
+    /// The default microphone, started, on this thread's COM.
+    ///
+    /// SAFETY: plain WASAPI calls on this thread's own COM objects.
+    unsafe fn open() -> windows::core::Result<(IAudioClient, IAudioCaptureClient)> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = devices.GetDefaultAudioEndpoint(eCapture, eConsole)?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let format = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: 1,
+                nSamplesPerSec: RATE,
+                nAvgBytesPerSec: BYTES_PER_SECOND as u32,
+                nBlockAlign: 2,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            // Shared mode converts the device's own format to this one.
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                2_000_000, // a 200 ms buffer, in 100 ns units
+                0,
+                &format,
+                None,
+            )?;
+            let capture: IAudioCaptureClient = client.GetService()?;
+            client.Start()?;
+            Ok((client, capture))
+        }
+    }
+
+    /// The wake word's endless stream: what arrived every 10 ms goes to `tx`.
+    pub fn stream(stop: &AtomicBool, ready: Sender<Result<(), String>>, tx: Sender<Vec<u8>>) {
+        // SAFETY: as in `record`.
+        unsafe {
+            let (client, capture) = match open() {
+                Ok(c) => {
+                    let _ = ready.send(Ok(()));
+                    c
+                }
+                Err(e) => {
+                    let _ = ready.send(Err(why(e)));
+                    return;
+                }
+            };
+            'run: while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+                let mut chunk = Vec::new();
+                loop {
+                    match capture.GetNextPacketSize() {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(_) => break 'run,
+                    }
+                    let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
+                    if capture
+                        .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
+                        .is_err()
+                    {
+                        break 'run;
+                    }
+                    let bytes = frames as usize * 2;
+                    if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+                        chunk.resize(chunk.len() + bytes, 0);
+                    } else {
+                        chunk.extend_from_slice(std::slice::from_raw_parts(data, bytes));
+                    }
+                    let _ = capture.ReleaseBuffer(frames);
+                }
+                if !chunk.is_empty() && tx.send(chunk).is_err() {
+                    break;
+                }
+            }
+            let _ = client.Stop();
+        }
+    }
+
     pub fn record(
         stop: &AtomicBool,
         level: &AtomicU32,
@@ -118,33 +216,6 @@ mod imp {
         // SAFETY: plain WASAPI calls on this thread's own COM objects; the
         // buffer GetBuffer hands out is read only before ReleaseBuffer.
         unsafe {
-            let open = || -> windows::core::Result<(IAudioClient, IAudioCaptureClient)> {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                let device = devices.GetDefaultAudioEndpoint(eCapture, eConsole)?;
-                let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-                let format = WAVEFORMATEX {
-                    wFormatTag: WAVE_FORMAT_PCM as u16,
-                    nChannels: 1,
-                    nSamplesPerSec: RATE,
-                    nAvgBytesPerSec: BYTES_PER_SECOND as u32,
-                    nBlockAlign: 2,
-                    wBitsPerSample: 16,
-                    cbSize: 0,
-                };
-                // Shared mode converts the device's own format to this one.
-                client.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                    2_000_000, // a 200 ms buffer, in 100 ns units
-                    0,
-                    &format,
-                    None,
-                )?;
-                let capture: IAudioCaptureClient = client.GetService()?;
-                client.Start()?;
-                Ok((client, capture))
-            };
             let (client, capture) = match open() {
                 Ok(c) => {
                     let _ = ready.send(Ok(()));
@@ -208,6 +279,9 @@ mod imp {
     ) -> Result<Vec<u8>, String> {
         let _ = ready.send(Err("No microphone support here.".into()));
         Err("No microphone support here.".into())
+    }
+    pub fn stream(_: &AtomicBool, ready: std::sync::mpsc::Sender<Result<(), String>>, _: Sender<Vec<u8>>) {
+        let _ = ready.send(Err("No microphone support here.".into()));
     }
 }
 

@@ -176,6 +176,43 @@ function renderVoice() {
   const saved = voice.openai_key_saved && !replacingOpenai;
   $("openaiSaved").style.display = saved ? "" : "none";
   $("openaiBox").style.display = saved ? "none" : "";
+  renderWake();
+}
+
+// Settings > Voice > Listen for "freefall": saved at once. It needs the
+// voice on and the speech model on this PC, whichever voice is picked.
+const WAKE_ON =
+  'Say "freefall, open Notepad". The microphone stays on. Each phrase is checked on this PC and dropped unless it starts with "freefall".';
+
+function renderWake() {
+  const off = voice.voice === "off";
+  $("wakeWord").checked = Boolean(voice.wake);
+  $("wakeWord").disabled = off;
+  $("wakeNote").textContent =
+    voice.wake_problem ||
+    (voice.wake ? WAKE_ON : off ? "Turn the voice on first." : "Off. Needs the speech model on this PC (On this PC above).");
+  $("wakeNote").className = voice.wake_problem ? "err" : "muted";
+}
+
+async function setWake(on) {
+  showError("");
+  try {
+    await invoke("set_wake", { on });
+  } catch (e) {
+    showError(e);
+  }
+  await refreshWake();
+}
+
+async function refreshWake() {
+  try {
+    const fresh = await invoke("get_voice");
+    voice.wake = fresh.wake;
+    voice.wake_problem = fresh.wake_problem;
+  } catch (e) {
+    showError(e);
+  }
+  renderVoice();
 }
 
 // Save the voice settings, with the pasted OpenAI key when there is one.
@@ -195,7 +232,8 @@ async function saveVoice() {
     if (openai) openai.key_saved = true;
     renderProviders();
   }
-  renderVoice();
+  // Voice off stops the listening for "freefall"; on again, it comes back.
+  await refreshWake();
 }
 
 // The new talk keys: the next key pressed with Ctrl, Alt, Shift or Win.
@@ -531,6 +569,7 @@ $("allowDrive").addEventListener("change", (e) => {
 });
 $("driveYes").addEventListener("click", () => setDrive(true));
 $("showBuddy").addEventListener("change", setBuddy);
+$("wakeWord").addEventListener("change", (e) => setWake(e.target.checked));
 $("followCursor").addEventListener("change", setBuddy);
 $("driveNo").addEventListener("click", renderDrive);
 $("accept").addEventListener("click", () => answer(true));

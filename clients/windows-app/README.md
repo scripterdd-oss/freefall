@@ -112,9 +112,25 @@ checks it and removes it (as administrator, on a machine you can throw away).
   - The popover shows the last thing you said and what came of it.
   - Esc twice cannot reach Freefall while an administrator window has the
     focus. Click a normal window first.
+- Listen for "freefall" (Settings > Voice, or the tray menu): no keys, say
+  "freefall, open Notepad".
+  - Off until you turn it on, and never on while the voice is off. It needs
+    the speech model on this PC, whichever voice is picked.
+  - The microphone stays open, so Windows shows its microphone icon the whole
+    time. A Bluetooth headset may drop to its call sound while it listens.
+  - The app cuts the sound into phrases by loudness. A helper with the
+    brain's Python (`src/wake.py`, low priority, no window) turns the start
+    of each phrase into text on this PC. A phrase that does not start with
+    "freefall" (after at most two words like "hey" or "ok") is dropped there:
+    nothing is kept or sent.
+  - "freefall" said alone waits 8 seconds for the request. What came after
+    the wake word goes to the brain as a typed request would, through the
+    same consent question and Allow cards. Esc twice stops it.
+  - It does not listen while a request runs or while you hold the talk keys.
 - The popover also takes a typed request, for when talking is not an option.
 - Settings live in `%APPDATA%\Freefall\settings.json` (the model, the
-  voice, the talk keys, Allow Drive and the last mode picked).
+  voice, the talk keys, Listen for "freefall", Allow Drive and the last mode
+  picked).
 
 ## Dry run and Drive
 

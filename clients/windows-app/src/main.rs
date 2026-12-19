@@ -11,8 +11,9 @@
 //! its own environment, as from the Mac app.
 //!
 //! Hold to talk (talk.rs): hold the talk keys, say what you want, let go.
-//! The brain turns the recording into text (`--stt`) and plans. The popover
-//! also takes a typed request. Both are dry runs until the user allows Drive
+//! The brain turns the recording into text (`--stt`) and plans. With Listen
+//! for "freefall" on (wake.rs), "freefall, open Notepad" does the same with
+//! no keys. The popover also takes a typed request. Both are dry runs until the user allows Drive
 //! in Settings > Drive and picks Drive in the popover; a drive run asks in
 //! the popover before each send, delete, pay or password step. The setup's
 //! test is always a dry run.
@@ -31,6 +32,7 @@ mod overlay;
 mod settings;
 mod talk;
 mod test_run;
+mod wake;
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -101,12 +103,14 @@ struct App {
     busy: AtomicBool,
     answer: Mutex<Option<Sender<bool>>>,
     talk: talk::TalkState,
+    wake: wake::WakeState,
     /// The local speech model is downloading.
     installing: AtomicBool,
 }
 
 struct Menus {
     autostart: CheckMenuItem<Wry>,
+    wake: CheckMenuItem<Wry>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -767,6 +771,9 @@ struct VoiceState {
     local: String,
     installing: bool,
     problem: Option<String>,
+    /// Listen for "freefall", and why it does not listen when it should.
+    wake: bool,
+    wake_problem: Option<String>,
 }
 
 /// `python -m freefall.cli speech-model ...`, the way the brain runs.
@@ -817,7 +824,7 @@ fn local_speech_status() -> String {
 
 #[tauri::command]
 async fn get_voice(app: AppHandle) -> VoiceState {
-    let (voice, keys, problem, installing) = {
+    let (voice, keys, problem, installing, wake, wake_problem) = {
         let state = app.state::<App>();
         let s = lock(&state.settings);
         (
@@ -825,6 +832,8 @@ async fn get_voice(app: AppHandle) -> VoiceState {
             hotkey::Keys::parse(&s.talk_keys).map_or(s.talk_keys.clone(), |k| k.text()),
             lock(&state.talk.problem).clone(),
             state.installing.load(Ordering::SeqCst),
+            s.wake(),
+            lock(&state.wake.problem).clone(),
         )
     };
     let local = tauri::async_runtime::spawn_blocking(local_speech_status)
@@ -837,6 +846,8 @@ async fn get_voice(app: AppHandle) -> VoiceState {
         local,
         installing,
         problem,
+        wake,
+        wake_problem,
     }
 }
 
@@ -876,8 +887,50 @@ fn save_voice_now(app: &AppHandle, voice: &str, keys: &str, key: Option<String>)
         return Err(e);
     }
     settings::save(&next)?;
+    // Voice off: no listening for "freefall" either.
+    wake::apply(app);
+    show_wake(app);
     restart_if_changed(app, &next.launch(), key.is_some() && voice == "openai");
     Ok(keys)
+}
+
+/// Settings > Voice and the tray menu: listen for "freefall". It needs the
+/// voice on and the speech model on this PC, which checks every phrase.
+#[tauri::command]
+async fn set_wake(app: AppHandle, on: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || set_wake_now(&app, on))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn set_wake_now(app: &AppHandle, on: bool) -> Result<(), String> {
+    let result = (|| {
+        let state = app.state::<App>();
+        if on {
+            if lock(&state.settings).voice() == "off" {
+                return Err("Turn the voice on first: Settings > Voice.".into());
+            }
+            if local_speech_status() != "ready" {
+                return Err("Download the speech model on this PC first: Settings > Voice, On this PC.".into());
+            }
+        }
+        let mut next = lock(&state.settings).clone();
+        next.wake_word = on;
+        settings::save(&next)?;
+        *lock(&state.settings) = next;
+        wake::apply(app);
+        Ok(())
+    })();
+    show_wake(app);
+    result
+}
+
+/// The tray menu's tick says whether Freefall listens for "freefall".
+fn show_wake(app: &AppHandle) {
+    let on = lock(&app.state::<App>().settings).wake();
+    if let Some(menus) = app.try_state::<Menus>() {
+        let _ = menus.wake.set_checked(on);
+    }
 }
 
 /// The Voice page records new talk keys: the current ones must not fire.
@@ -1031,6 +1084,7 @@ fn main() {
             set_mode,
             ask_text,
             set_buddy,
+            set_wake,
             overlay::buddy_screen
         ])
         .setup(move |app| {
@@ -1041,6 +1095,9 @@ fn main() {
             let start_item = MenuItem::with_id(handle, "start", "Start brain", true, None::<&str>)?;
             let stop_item = MenuItem::with_id(handle, "stop", "Stop brain", true, None::<&str>)?;
             let sign_in = CheckMenuItem::with_id(handle, "autostart", "Start at sign-in", true, enabled, None::<&str>)?;
+            let wake_on = lock(&handle.state::<App>().settings).wake();
+            let wake_item =
+                CheckMenuItem::with_id(handle, "wake", "Listen for \"freefall\"", true, wake_on, None::<&str>)?;
             let quit_item = MenuItem::with_id(handle, "quit", "Quit Freefall", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(handle)?;
             let sep2 = PredefinedMenuItem::separator(handle)?;
@@ -1052,6 +1109,7 @@ fn main() {
                     &sep,
                     &start_item,
                     &stop_item,
+                    &wake_item,
                     &sign_in,
                     &sep2,
                     &quit_item,
@@ -1059,6 +1117,7 @@ fn main() {
             )?;
             app.manage(Menus {
                 autostart: sign_in.clone(),
+                wake: wake_item.clone(),
             });
             let icon = handle.default_window_icon().cloned().ok_or("no app icon")?;
             TrayIconBuilder::with_id(TRAY)
@@ -1074,6 +1133,15 @@ fn main() {
                     "autostart" => {
                         let on = !app.autolaunch().is_enabled().unwrap_or(false);
                         let _ = set_autostart(app, on);
+                    }
+                    "wake" => {
+                        let app = app.clone();
+                        std::thread::spawn(move || {
+                            let on = !lock(&app.state::<App>().settings).wake();
+                            if let Err(e) = set_wake_now(&app, on) {
+                                talk::pill(&app, "error", e, Some(8));
+                            }
+                        });
                     }
                     "quit" => quit(app),
                     _ => {}
@@ -1094,6 +1162,7 @@ fn main() {
             overlay::init(handle);
             // Keys another app holds: the popover and Settings > Voice say so.
             let _ = talk::apply(handle);
+            wake::apply(handle);
             // A first launch opens the setup, later ones show where Freefall
             // lives; a start at sign-in stays quiet.
             if !at_sign_in {

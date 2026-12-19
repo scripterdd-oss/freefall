@@ -103,6 +103,11 @@ impl TalkState {
     pub fn paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
     }
+
+    /// The talk keys are held: a recording is under way.
+    pub fn recording(&self) -> bool {
+        lock(&self.recording).is_some()
+    }
 }
 
 fn on_talk(app: &AppHandle, t: Talk) {
@@ -238,6 +243,23 @@ pub fn typed(app: &AppHandle, text: String) -> Result<(), String> {
         run(&app, Request::Text(text));
     });
     Ok(())
+}
+
+/// A request said after "freefall" (wake.rs), already text from the speech
+/// model on this PC: it runs like one said with the talk keys, on the window
+/// in front.
+pub fn woken(app: &AppHandle, text: String) {
+    let state = app.state::<App>();
+    if state.busy.swap(true, Ordering::SeqCst) {
+        return pill(app, "hint", "Busy with the last request. Esc twice stops it.", Some(3));
+    }
+    state.talk.front.store(imp::foreground(), Ordering::SeqCst);
+    *lock(&state.talk.last) = Some(format!("You said: {text}"));
+    if overlay::on(app) {
+        overlay::send(app, Show::Heard { text: text.clone() });
+    }
+    let app = app.clone();
+    std::thread::spawn(move || run(&app, Request::Text(text)));
 }
 
 /// What the pill says while a run works: its kind and text.
