@@ -102,7 +102,10 @@ checks it and removes it (as administrator, on a machine you can throw away).
   - The brain turns the recording into text and plans the task. Speech to
     text is local (parakeet, about 670 MB, installed from Settings > Voice
     into `~/.freefall/models`) or OpenAI when the OpenAI key is saved. Voice
-    can also be off.
+    can also be off. The installer's brain ships the local speech engine
+    (ONNX Runtime and onnx-asr, hash-locked like the rest); only the model
+    is downloaded. ONNX Runtime also needs the Microsoft Visual C++
+    Redistributable (x64), which most PCs already have.
   - A small pill at the bottom of the screen says what happens: Listening,
     Heard, Thinking, then how many steps were planned. It never takes the
     focus and is left out of every screen capture.

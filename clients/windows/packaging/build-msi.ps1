@@ -14,7 +14,8 @@
      The build fails unless each one is validly signed by its exact expected
      signer (the PSF, or Microsoft for the two Visual C++ runtime DLLs).
   3. The brain's dependencies from the hash lock scripts\brain-lock-windows.txt
-     (--require-hashes --no-deps, wheels only, PyPI only, no pip config), then
+     (--require-hashes --no-deps, wheels only, PyPI only, no pip config; the
+     local-stt extra included, as in the DMG), then
      the brain built offline from this checkout, by a host Python of the same
      minor version (the embeddable one has no pip).
   4. WiX Toolset 5 (pinned) builds out\Freefall-<version>-x64.msi.
@@ -249,6 +250,11 @@ if ($LASTEXITCODE -ne 0) { throw "the bundled brain does not import" }
 # What mcp needs of the pruned pywin32 (Job Objects for stdio child processes).
 & $Python -I -B -c "import pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('pywin32 ok')"
 if ($LASTEXITCODE -ne 0) { throw "pywin32 as pruned does not import" }
+# The local-stt extra (the tray app's on-PC voice) imports, as the DMG build's
+# smoke does: a broken speech engine fails the build, not the first talk.
+# ONNX Runtime also loads msvcp140.dll from the Visual C++ Redistributable.
+& $Python -I -B -c "import onnxruntime, onnx_asr, numpy; print('local speech ok', onnxruntime.__version__)"
+if ($LASTEXITCODE -ne 0) { throw "the local speech engine (local-stt) does not import" }
 # The launchers: freefall.cmd (the Start menu entry) starts the brain through
 # freefall-brain.cmd and asks for tasks; bin\freefall-brain.cmd runs that one
 # from PATH, which holds only bin\ (public #1105). cmd.exe runs them, so no
