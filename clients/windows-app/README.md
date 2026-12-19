@@ -30,7 +30,9 @@ What it does today:
   3. What leaves your computer: who receives the screen with this model, what
      is sent, what stays, and how to stop (Esc twice, and why it may not
      reach Freefall while an administrator window has focus).
-  4. Test: a dry run on the real screen with a line you type. It says what it
+  4. Drive: the Allow Drive switch, off by default. The page says what Drive
+     does (real clicks and keys on this PC) before it can be turned on.
+  5. Test: a dry run on the real screen with a line you type. It says what it
      would do and touches nothing. The consent question is the core gate's own
      words and file (`~/.freefall/client-consent.json`), the same as the
      terminal client; Accept and Don't share stand in for Enter and n.
@@ -53,11 +55,39 @@ What it does today:
   - The popover shows the last thing you said and what came of it.
   - Esc twice cannot reach Freefall while an administrator window has the
     focus. Click a normal window first.
+- The popover also takes a typed request, for when talking is not an option.
 - Settings live in `%APPDATA%\Freefall\settings.json` (the model, the
-  voice and the talk keys).
+  voice, the talk keys, Allow Drive and the last mode picked).
 
-Every request is still a dry run: nothing is clicked or typed. Drive mode and
-the overlay come in later steps.
+## Dry run and Drive
+
+The popover has a Dry run / Drive picker. Hold to talk and typed requests
+both use it. Dry run says what it would do and touches nothing. Drive stays
+locked until Settings > Drive allows it.
+
+In Drive, Freefall clicks and types on the real screen:
+
+- Only the app drives, through the core's drive entry, after the consent
+  question. The terminal client still refuses `--mode drive`.
+- Sending, deleting, paying or typing a password (the brain's own check, for
+  example Ctrl+Enter or a Delete button) opens an ask card in the popover:
+  the step, Allow and Deny, and a countdown. No answer in time is Deny.
+  Clicking the card is not a takeover. Esc twice is Deny and stops the task.
+- Esc twice stops everything at any time and lets go of the mouse and keys.
+  It cannot reach Freefall while an administrator (elevated) window has the
+  focus: click a normal window first.
+- Typing goes one character per call with a 15 ms pause, on purpose: faster
+  typing corrupted text in Notepad. The brain refuses a type line over 1000
+  characters.
+- `--private WindowsTerminal` and `--private ApplicationFrameHost` are
+  refused on purpose.
+- Drive cannot start apps yet (`open "Notepad"` is refused): open the app
+  first, then ask.
+- A model on this PC (Ollama, LM Studio) can take 20 s a step. The app gives
+  its brain 300 s a task (`FREEFALL_MAX_SECONDS`, unless you set it) instead
+  of 120 s, and waits 320 s. Cloud models keep 120 s.
+
+The companion overlay comes in a later step.
 
 ## Build and run (development)
 
@@ -88,3 +118,5 @@ Development builds only (release builds ignore these):
 - `FREEFALL_PILL_IN_CAPTURES=1` leaves the pill in screen captures, for
   screenshots of it.
 - Each brain line of a talk run is printed to stderr as `talk: ...`.
+- `FREEFALL_KEEP_POPOVER=1` keeps the popover open when it loses the focus,
+  so UI Automation can click it.
